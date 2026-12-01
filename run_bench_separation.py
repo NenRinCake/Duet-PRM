@@ -7,8 +7,8 @@ orchestrates existing implementations without changing scoring or metrics.
 Inputs contain one trajectory per line with prob_idx/plan_idx/exec_idx/plan/
 steps/answer/correct fields. Either one or multiple chains per problem work.
 correct=True/False identify outcome groups; correct=None is excluded.
-Provide --problems to score the original question. Without it, the first plan
-description is used as a fallback question and can distort scoring.
+The --problems file is required so every PRM scores the original question.
+Invalid question references are rejected before loading the scoring model.
 
 Examples:
   python run_bench_separation.py --traj runs/eval/math500.jsonl --problems data/math500.jsonl --mode ours --dual_score --score_scheme v6 --how mean,min
@@ -21,6 +21,7 @@ import argparse, json, types
 from collections import defaultdict
 
 import eval_bon
+from problem_inputs import load_problem_records, require_problem_texts
 from eval_separation import (chain_scores, point, cluster_bootstrap_ci,
                              separation, cohens_d, auc, fmt, fmt_ci)
 
@@ -39,7 +40,7 @@ def build_scorer_args(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--traj", required=True, help="bench 轨迹 jsonl (带 correct)")
-    ap.add_argument("--problems", default=None, help="原始题目 jsonl (强烈建议传)")
+    ap.add_argument("--problems", required=True, help="Original problems JSONL file")
     ap.add_argument("--mode", default="ours", choices=["ours", "scalar", "skywork"])
     ap.add_argument("--prm", default=None, help="PRM 模型路径 (三种 mode 都需要)")
     # ---- Generative dual-score PRM and classification format ----
@@ -105,26 +106,11 @@ def main():
         print(f"⚠ 严重警告: 正确链={n_corr_total}, 错误链={n_wrong_total} —— 有一类为空, "
               f"分离度/AUC 无定义。换更难/更易的 bench 或调采样温度让两类都有量。")
 
-    problems = [json.loads(l) for l in open(a.problems)] if a.problems else None
-    if problems is None:
-        print("⚠ 未传 --problems: PRM 输入将退化用 plan 首句当题面, 打分会失真, 强烈建议补上")
-    else:
-        # Normalize benchmark problem/answer field names to problem/answer so that
-        # eval_bon.score_ours/score_scalar/score_skywork can all access ["problem"].
-        for p in problems:
-            if "problem" not in p:
-                for k in ("question", "query", "prompt", "input"):
-                    if k in p:
-                        p["problem"] = p[k]; break
-            if "answer" not in p:
-                for k in ("solution", "gt", "gt_answer", "target", "label"):
-                    if k in p:
-                        p["answer"] = p[k]; break
-        miss = sum(1 for p in problems if p.get("problem") is None)
-        if miss:
-            raise SystemExit(
-                f"[字段错误] {miss}/{len(problems)} 条题目没有可识别的题面字段; "
-                f"首行: {json.dumps(problems[0], ensure_ascii=False)[:200]}")
+    try:
+        problems = load_problem_records(a.problems)
+        require_problem_texts(problems, by_prob)
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
 
     print(f"\nbench={a.traj}  mode={a.mode}"
           + (f"  scheme={a.score_scheme}" if a.dual_score else "")

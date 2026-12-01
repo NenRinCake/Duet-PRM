@@ -63,6 +63,7 @@ The trained model outputs two discrete scores:
 ├── verify_rules.py                # Execution verification and provenance
 ├── assemble_dataset.py            # SFT dataset assembly
 ├── verifier.py                    # Mathematical answer verification
+├── problem_inputs.py              # Original-question loading and reference validation
 ├── prm_sft.yaml                   # Active full-parameter SFT configuration
 ├── run_prm_sft.sh                 # Dataset registration and training launcher
 ├── register_dataset.json          # Manual LLaMA-Factory registration example
@@ -290,7 +291,7 @@ The PRM service and policy sampler run in separate processes. Model identifiers,
 
 - Keep **M**, **N**, decoding temperatures, and random seeds fixed when comparing PRMs.
 - Reuse the same candidate trajectories across selection methods for a fair Best-of-N comparison.
-- Always pass the original problem file during evaluation; otherwise the evaluator must fall back to incomplete trajectory context.
+- `--problems` is required for dataset assembly and PRM scoring. It must contain the original questions in the same row order used to generate the trajectories (`prob_idx` is a zero-based row index). Missing questions, empty question text, and invalid indices are rejected before model loading. Majority voting and shard merging do not require this file.
 - Match `--score_scheme` to the training target format used by the evaluated checkpoint.
 - Use a fresh `OUTPUT_DIR` for every training run.
 

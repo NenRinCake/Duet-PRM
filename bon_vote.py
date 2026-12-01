@@ -22,6 +22,7 @@ import os
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse, json, re, glob
 from collections import defaultdict, Counter
+from problem_inputs import load_problem_records, require_problem_texts
 
 # ---------------- Dual-score parsing (matches the training output format) ----------------
 PLAN_RE = re.compile(r"<plan_score>\s*([0-9]*\.?[0-9]+)\s*</plan_score>")
@@ -107,6 +108,7 @@ def combine(step_agg, plan_score, mode="multiply", weight=0.3):
 
 # ---------------- Scoring: generative dual-score PRM (batched vLLM) ----------------
 def score_ours(by_prob, problems, args):
+    problem_texts = require_problem_texts(problems, by_prob)
     from vllm import LLM, SamplingParams
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.prm, trust_remote_code=True)
@@ -124,7 +126,7 @@ def score_ours(by_prob, problems, args):
     budget = args.max_model_len - args.max_gen - 16
     n_skip_long = 0
     for prob_idx, cand in by_prob.items():
-        ptext = problems[prob_idx]["problem"] if problems else cand[0]["plan"][0]["desc"] if cand[0]["plan"] else ""
+        ptext = problem_texts[prob_idx]
         for tpos, t in enumerate(cand):
             for i, s in enumerate(t["steps"]):       # Empty chains have steps=[] and produce no scoring prompt.
                 p = chat(build_input(ptext, t["plan"], t["steps"][:i], s))
@@ -155,6 +157,7 @@ def score_ours(by_prob, problems, args):
 # ---------------- Scoring: scalar-head PRM (e.g. Qwen2.5-Math-PRM) ----------------
 # External PRMs have no plan score; an empty plan score makes chain_final use only the mean step score.
 def score_scalar(by_prob, problems, args):
+    problem_texts = require_problem_texts(problems, by_prob)
     import torch
     from transformers import AutoModel, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.prm, trust_remote_code=True)
@@ -180,7 +183,7 @@ def score_scalar(by_prob, problems, args):
     tag = f"[shard {args.shard_id}] " if args.num_shards > 1 else ""
     done = 0; total = sum(len(v) for v in by_prob.values())
     for prob_idx, cand in by_prob.items():
-        ptext = problems[prob_idx]["problem"] if problems else (cand[0]["plan"][0]["desc"] if cand[0]["plan"] else "")
+        ptext = problem_texts[prob_idx]
         for tpos, t in enumerate(cand):
             try:
                 scs = _scores(ptext, t["steps"]) if t["steps"] else []
@@ -194,6 +197,7 @@ def score_scalar(by_prob, problems, args):
 
 # ---------------- Scoring: Skywork ----------------
 def score_skywork(by_prob, problems, args):
+    problem_texts = require_problem_texts(problems, by_prob)
     import sys
     import torch
     from transformers import AutoTokenizer
@@ -221,7 +225,7 @@ def score_skywork(by_prob, problems, args):
     tag = f"[shard {args.shard_id}] " if args.num_shards > 1 else ""
     done = 0; total = sum(len(v) for v in by_prob.values())
     for prob_idx, cand in by_prob.items():
-        ptext = problems[prob_idx]["problem"] if problems else (cand[0]["plan"][0]["desc"] if cand[0]["plan"] else "")
+        ptext = problem_texts[prob_idx]
         for tpos, t in enumerate(cand):
             try:
                 scs = _scores(ptext, t["steps"]) if t["steps"] else []
@@ -355,7 +359,8 @@ def main():
     ap.add_argument("--mode", default="ours",
                     choices=["ours", "scalar", "skywork", "majority", "merge"])
     ap.add_argument("--traj", required=True, help="候选轨迹 jsonl (每题多条候选)")
-    ap.add_argument("--problems", default=None)
+    ap.add_argument("--problems", default=None,
+                    help="Original problems JSONL; required for ours/scalar/skywork")
     ap.add_argument("--prm", default=None)
     ap.add_argument("--score_scheme", default="v6", choices=list(INSTRUCTION_VARIANTS))
     ap.add_argument("--combine", default="multiply", choices=["multiply", "weighted", "none"])
@@ -371,6 +376,8 @@ def main():
     ap.add_argument("--shard_glob", default=None)
     ap.add_argument("--out", default="runs/bon/report.json")
     args = ap.parse_args()
+    if args.mode in SCORERS and not args.problems:
+        ap.error(f"--mode {args.mode} requires --problems (original questions JSONL)")
 
     trajs = [json.loads(l) for l in open(args.traj)]
     by_prob_full = defaultdict(list)
@@ -378,12 +385,12 @@ def main():
         by_prob_full[t["prob_idx"]].append(t)
 
     problems = None
-    if args.problems:
-        problems = [json.loads(l) for l in open(args.problems)]
-        for p in problems:                       # Normalize benchmark fields such as question and final_answer.
-            if "problem" not in p:
-                for k in ("question", "query", "prompt", "input"):
-                    if k in p and p[k] is not None: p["problem"] = p[k]; break
+    if args.mode in SCORERS:
+        try:
+            problems = load_problem_records(args.problems)
+            require_problem_texts(problems, by_prob_full)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
 
     if os.path.dirname(args.out):
         os.makedirs(os.path.dirname(args.out), exist_ok=True)

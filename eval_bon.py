@@ -21,6 +21,7 @@ import os
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse, json, re, glob
 from collections import defaultdict, Counter
+from problem_inputs import load_problem_records, require_problem_texts
 
 try:
     from verifier import is_correct
@@ -206,6 +207,7 @@ def combine_with_plan(step_agg, plan_score, mode, weight):
 
 # ===================== Scoring: generative PRM, single or dual scores =====================
 def score_ours(by_prob, problems, args):
+    problem_texts = require_problem_texts(problems, by_prob)
     from vllm import LLM, SamplingParams
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.prm, trust_remote_code=True)
@@ -225,10 +227,7 @@ def score_ours(by_prob, problems, args):
     skipped_long = []
     budget = args.max_model_len - args.max_gen - 16
     for prob_idx, cand in by_prob.items():
-        item = problems[prob_idx]
-        ptext = item.get("problem") or item.get("question")
-        if ptext is None:
-            raise KeyError(f"Problem {prob_idx} contains neither 'problem' nor 'question'")
+        ptext = problem_texts[prob_idx]
         for tpos, t in enumerate(cand):
             for i, s in enumerate(t["steps"]):
                 p = chat(builder(ptext, t["plan"], t["steps"][:i], s))
@@ -294,6 +293,7 @@ def score_ours(by_prob, problems, args):
 
 # ===================== Scoring: scalar-head PRM =====================
 def score_scalar(by_prob, problems, args):
+    problem_texts = require_problem_texts(problems, by_prob)
     import torch
     from transformers import AutoModel, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.prm, trust_remote_code=True)
@@ -329,7 +329,7 @@ def score_scalar(by_prob, problems, args):
     total = sum(len(v) for v in by_prob.values()); done = 0
     tag = f"[shard {args.shard_id}] " if args.num_shards > 1 else ""
     for prob_idx, cand in by_prob.items():
-        ptext = (problems[prob_idx].get("problem") or problems[prob_idx].get("question")) if problems else cand[0]["plan"][0]["desc"]
+        ptext = problem_texts[prob_idx]
         for tpos, t in enumerate(cand):
             try:
                 scs = _scalar_step_scores(ptext, t["plan"], t["steps"])
@@ -343,6 +343,7 @@ def score_scalar(by_prob, problems, args):
 
 # ===================== Scoring: Skywork =====================
 def score_skywork(by_prob, problems, args):
+    problem_texts = require_problem_texts(problems, by_prob)
     import sys
     import torch
     from transformers import AutoTokenizer
@@ -374,7 +375,7 @@ def score_skywork(by_prob, problems, args):
     total = sum(len(v) for v in by_prob.values()); done = 0
     tag = f"[shard {args.shard_id}] " if args.num_shards > 1 else ""
     for prob_idx, cand in by_prob.items():
-        ptext = (problems[prob_idx].get("problem") or problems[prob_idx].get("question")) if problems else cand[0]["plan"][0]["desc"]
+        ptext = problem_texts[prob_idx]
         for tpos, t in enumerate(cand):
             try:
                 scs = _sky_step_scores(ptext, t["steps"])
@@ -745,7 +746,8 @@ def main():
                     choices=["ours", "scalar", "skywork", "majority", "merge"])
     ap.add_argument("--prm", default=None)
     ap.add_argument("--traj", default="runs/eval/trajectories.jsonl")
-    ap.add_argument("--problems", default=None)
+    ap.add_argument("--problems", default=None,
+                    help="Original problems JSONL; required for ours/scalar/skywork")
     ap.add_argument("--out", default="runs/eval/bon_report.json")
     ap.add_argument("--max_model_len", type=int, default=8192)
     ap.add_argument("--tp", type=int, default=1)
@@ -769,6 +771,8 @@ def main():
     ap.add_argument("--shard_id", type=int, default=0)
     ap.add_argument("--shard_glob", default=None)
     args = ap.parse_args()
+    if args.mode in ("ours", "scalar", "skywork") and not args.problems:
+        ap.error(f"--mode {args.mode} requires --problems (original questions JSONL)")
     if args.mode in ("ours", "scalar", "skywork") and not args.prm:
         ap.error(f"--mode {args.mode} 需要 --prm")
     if args.mode == "merge" and not args.shard_glob:
@@ -782,9 +786,15 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     trajs = [json.loads(l) for l in open(args.traj)]
-    problems = [json.loads(l) for l in open(args.problems)] if args.problems else None
     by_prob_full = defaultdict(list)
     for t in trajs: by_prob_full[t["prob_idx"]].append(t)
+    problems = None
+    if args.mode in ("ours", "scalar", "skywork"):
+        try:
+            problems = load_problem_records(args.problems)
+            require_problem_texts(problems, by_prob_full)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
 
     # ---------------- merge ----------------
     if args.mode == "merge":

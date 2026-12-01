@@ -8,13 +8,13 @@
 #   bash run_bon_vote.sh scalar  /path/Qwen  runs/bon/cand.jsonl data/olympiad.jsonl v6 runs/bon/qwen    8
 #   bash run_bon_vote.sh skywork /path/Sky   runs/bon/cand.jsonl data/olympiad.jsonl v6 runs/bon/skywork 8
 # (Majority voting requires neither a PRM nor multiple GPUs; run it directly:
-#    python bon_vote.py --mode majority --traj <cand> --problems <prob> --out runs/bon/majority.json )
+#    python bon_vote.py --mode majority --traj <cand> --out runs/bon/majority.json )
 
 set -e
 MODE=$1
 PRM=$2
 TRAJ=$3
-PROBLEMS=$4
+PROBLEMS=${4:?Original problems JSONL file is required for PRM scoring}
 SCHEME=${5:-v6}
 OUT=${6:-runs/bon/report}
 NGPU=${7:-8}

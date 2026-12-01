@@ -19,6 +19,7 @@ executions. This regroups discrete empirical targets rather than imposing
 fine-grained regression. Step-score compression remains unchanged from v4."""
 import argparse, json, random
 from collections import defaultdict
+from problem_inputs import load_problem_records, require_problem_texts
 
 # ============================================================ step_score compression table (validated in v4; unchanged)
 BAD_PROV  = {"localized_fail", "suspect"}
@@ -98,7 +99,7 @@ def main():
     ap.add_argument("--traj", default="runs/v0/trajectories.jsonl")
     ap.add_argument("--labels", default="runs/v0/step_labels.jsonl")
     ap.add_argument("--c2", default="runs/v0/c2_labels.jsonl")
-    ap.add_argument("--problems", default=None)
+    ap.add_argument("--problems", required=True, help="Original problems JSONL file")
     ap.add_argument("--out", default="runs/v0/sft_dataset_v6.jsonl")
     ap.add_argument("--drop_suspect", action="store_true")
     ap.add_argument("--keep_uncertain", action="store_true")
@@ -115,11 +116,15 @@ def main():
     random.seed(args.seed)
 
     trajs = [json.loads(l) for l in open(args.traj)]
+    try:
+        problems = load_problem_records(args.problems)
+        problem_texts = require_problem_texts(problems, (t["prob_idx"] for t in trajs))
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
     labels = {(r["prob_idx"], r["plan_idx"], r["exec_idx"], r["step"]): r
               for r in (json.loads(l) for l in open(args.labels))}
     c2 = {(r["prob_idx"], r["plan_idx"], r["exec_idx"], r["step"]): r
           for r in (json.loads(l) for l in open(args.c2))}
-    problems = [json.loads(l) for l in open(args.problems)] if args.problems else None
 
     base_records = []
     bad_step_records = []
@@ -128,8 +133,7 @@ def main():
     plan_score_hist = defaultdict(int)
 
     for t in trajs:
-        prob_text = (problems[t["prob_idx"]]["problem"] if problems
-                     else t["plan"][0]["desc"])
+        prob_text = problem_texts[t["prob_idx"]]
         plan_score = compute_plan_score(t.get("plan_quality"), t.get("plan_trunc_rate"),
                                         args.trunc_veto_threshold)
         if plan_score is None:
