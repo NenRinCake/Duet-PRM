@@ -1,30 +1,22 @@
-"""
-eval_bon.py — Best-of-N 评测 (因式分解 PRM), 支持 v5 双分数格式
+"""Best-of-N evaluation for factorized PRMs, including the v5 dual-score format.
 
-== v5 新增: --dual_score 模式 ==
-配合 assemble_dataset.py v5 训出的模型: 不再生成长推理文本, 直出
-<plan_score>/<step_score> 两个数。step_score 用于聚合(min/mean/last,
-逐步骤), plan_score 是该候选(plan)整体的成功率估计, 在聚合后作为独立
-因子参与链分组合 (--plan_combine), 训练和组合公式解耦, 可单独做消融:
-  --plan_combine none      : 忽略plan_score, 等价于只用step_score (baseline)
-  --plan_combine weighted  : final = (1-w)*step_agg + w*plan_score (默认, 稳健)
-  --plan_combine multiply  : final = step_agg * plan_score (更激进, 对plan_score
-                              噪声敏感 —— 一个运气差被打低分的plan会把整条
-                              候选的分数直接清零, 哪怰step全对)
-不加 --dual_score 时, 完全是旧的单分数 <score> 行为, 不受影响。
+With --dual_score, a model trained on the corresponding dataset format emits
+plan_score and step_score directly. Aggregate the step scores using min, mean,
+or last, then combine the candidate's plan estimate with --plan_combine:
+  none: ignore the plan score (step-only baseline);
+  weighted: (1-w)*step_agg + w*plan_score (the default);
+  multiply: step_agg * plan_score (sensitive to low noisy plan estimates).
+Without --dual_score, retain legacy single-score behavior.
 
-四种 --mode (候选解 trajectories.jsonl 完全复用, 保证对比公平):
-  ours      你的生成式 PRM (单分数 <score> 或 --dual_score 双分数)  (需 --prm)
-  scalar    打分头 PRM (如 Qwen2.5-Math-PRM-7B)                      (需 --prm)
-  skywork   Skywork-o1-Open-PRM 专用接口                              (需 --prm)
-  majority  多数投票, 不需要任何 PRM                                   (无需 --prm)
-  merge     合并多个分片(--shard_id/--num_shards)的结果, 出最终报告
+Modes reuse the same candidate trajectories:
+  ours: generative single- or dual-score PRM; requires --prm;
+  scalar: scalar-head PRM; requires --prm;
+  skywork: Skywork-specific inference interface; requires --prm;
+  majority: vote without a PRM;
+  merge: combine data-parallel shard results into a report.
 
-== 多卡数据并行 ==
-若模型的 num_key_value_heads 限制了 vLLM tensor_parallel 的最大 tp, 改用数据
-并行: N 张卡各自独立加载一份模型 (--tp 1), 按 prob_idx % num_shards 切题,
-互不通信。用法见 run_eval_parallel.sh。
-"""
+If model architecture limits tensor parallelism, run independent --tp 1 model
+replicas and shard problems by prob_idx % num_shards. See run_eval_parallel.sh."""
 import os
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse, json, re, glob
@@ -37,7 +29,7 @@ except ImportError:
         try: return abs(float(a) - float(g)) < 1e-6
         except Exception: return str(a).strip() == str(g).strip()
 
-# ===================== 解析: 单分数 (v1-v4 旧格式) =====================
+# ===================== Parsing: legacy single-score format (v1-v4) =====================
 SCORE_RE = re.compile(r"<score>\s*([0-9]*\.?[0-9]+)\s*</score>")
 SUMMARY_TAG_RE = re.compile(r"<summary>\s*([0-9]*\.?[0-9]+)\s*</summary>")
 SUMMARY_TXT_RE = re.compile(r"summary score is\s*([0-9]*\.?[0-9]+)", re.IGNORECASE)
@@ -69,12 +61,12 @@ def parse_score(text):
         except ValueError: pass
     return None
 
-# ===================== 解析: 双分数 (v5新格式) =====================
+# ===================== Parsing: dual-score format (introduced in v5) =====================
 PLAN_SCORE_RE = re.compile(r"<plan_score>\s*([0-9]*\.?[0-9]+)\s*</plan_score>")
 STEP_SCORE_RE = re.compile(r"<step_score>\s*([0-9]*\.?[0-9]+)\s*</step_score>")
 
 def parse_dual_score(text):
-    """返回 (plan_score, step_score), 任一未匹配则为 None。"""
+    """Return (plan_score, step_score); either component is None when its tag is absent."""
     t = text or ""
     plan_score = step_score = None
     m = PLAN_SCORE_RE.search(t)
@@ -87,7 +79,7 @@ def parse_dual_score(text):
         except ValueError: pass
     return plan_score, step_score
 
-# ===================== 输入渲染: 单分数旧格式 (与v1-v4 assemble_dataset.py一致) =====================
+# ===================== Single-score input rendering (matches v1-v4 assemble_dataset.py) =====================
 INSTRUCTION = ("You are a process reward model. Assess the given reasoning step "
                "along three dimensions in order: plan quality, adherence to the "
                "plan, and execution correctness. Give the reasoning for each "
@@ -103,7 +95,7 @@ def build_input(problem, plan, steps_so_far, cur_step):
             f"Execution history so far:{hist if hist else ' (none)'}\n"
             f"{cur}\nProvide the process-reward judgment for the [Current step].")
 
-# ===================== 输入渲染: 双分数v5新格式 (与v5 assemble_dataset.py一致) =====================
+# ===================== Dual-score input rendering (matches v5 assemble_dataset.py) =====================
 PREAMBLE_DUAL = (
     "You are given a PLAN (a multi-stage solution strategy) and an EXECUTION "
     "HISTORY ending in a CURRENT STEP. Output exactly two scores and nothing else:\n"
@@ -141,16 +133,16 @@ SUFFIX_DUAL = (
 def _build_dual_instr(plan_part, step_part):
     return PREAMBLE_DUAL + plan_part + "\n" + step_part + SUFFIX_DUAL
 
-# 三个版本分别对应训练时实际用过的三种标签方案, 必须跟--prm指向的checkpoint
-# 严格一一对应, 错配会重演之前"忘了同步INSTRUCTION_DUAL"那次的bug(训练/评测
-# 指令不一致, 不报错但分数不准, 非常隐蔽) —— 用--score_scheme显式选择,
-# 不再靠手动改这个文件里的文字来切换, 避免再次靠记忆对齐出错。
+# The three versions correspond to the label schemes used in training and must match the checkpoint
+# selected by --prm. A training/evaluation instruction mismatch can silently corrupt scores.
+# Choose the scheme explicitly with --score_scheme instead of editing instruction text here,
+# so the evaluation format remains aligned with the checkpoint.
 INSTRUCTION_DUAL_VARIANTS = {
-    # v6: plan_score/step_score都还是三分类(最早的版本, 50题+三分类基线)
+    # v6: both plan_score and step_score use three classes (the original 50-problem classification baseline).
     "v6": _build_dual_instr(PLAN_INSTR_3CLASS, STEP_INSTR_3CLASS),
-    # step01: 只把step_score改成二分类, plan_score保留三分类 (追平v6, 72.7%那一版)
+    # step01: binary step_score with a three-class plan_score (the variant that matched v6 at 72.7%).
     "step01": _build_dual_instr(PLAN_INSTR_3CLASS, STEP_INSTR_BINARY),
-    # full01: plan_score和step_score都改成二分类 (最新版本)
+    # full01: both plan_score and step_score are binary (the newest label scheme).
     "full01": _build_dual_instr(PLAN_INSTR_BINARY, STEP_INSTR_BINARY),
 }
 
@@ -173,21 +165,21 @@ def aggregate(step_scores, how):
     xs = [s if s is not None else 0.5 for s in step_scores]
     mn, mu, lst = min(xs), sum(xs)/len(xs), xs[-1]
     if how == "confident_mean":
-        # 给每一步按"离0.5有多远"加权: 0.5(诚实弃权)权重=0, 0/1(confident判断)权重=1。
-        # 动机: 难题数据里诚实的0.5变多了, 普通mean会被这些"弃权票"拉向中间稀释掉
-        # confident判断的信号; 这个聚合方式让confident的判断主导链分, 不被弃权票拖累。
+        # Weight each step by its distance from 0.5: an abstention has weight zero, and scores 0/1 have weight one.
+        # On harder data, additional 0.5 predictions can dilute confident judgments under an ordinary mean.
+        # This aggregation lets confident judgments determine the chain score without abstention dilution.
         weights = [abs(x - 0.5) * 2 for x in xs]
         wsum = sum(weights)
-        if wsum < 1e-9:          # 全部都是0.5(整条链没有一步给出confident判断)
-            return mu            # 退化成普通mean, 没有更好的依据
+        if wsum < 1e-9:          # All predictions equal 0.5: the chain contains no confident judgment.
+            return mu            # Fall back to the ordinary mean because no stronger evidence is available.
         return sum(x * w for x, w in zip(xs, weights)) / wsum
     if how == "adaptive_mean":
-        # confident_mean在confident判断很稀少时(比如AIME24这种比round2更难的数据)
-        # 有个没被早期测试覆盖到的风险: 全部权重压在仅剩的1-2个confident点上, 这1-2个
-        # 点一旦是噪声, 整条链的分就被这一两个点完全主宰, 没有其他信息去稀释/纠正它 ——
-        # 这正是AIME24上confident_mean变成最差的可能机制。这里按"这条链里confident
-        # 判断占的比例"在confident_mean和mean之间自动插值: 占比高时趋近confident_mean
-        # (沿用它在MATH上验证过的优势), 占比低时趋近mean(避免被极少数噪声点完全主宰)。
+        # When confident judgments are rare (e.g. on AIME24), confident_mean may rely on only one or two points.
+        # Noise in those points can then dominate the entire chain, with no other evidence to dilute it.
+        # This is a possible reason why confident_mean performed poorly on AIME24.
+        # Interpolate between confident_mean and the ordinary mean using the fraction of confident judgments:
+        # a high fraction favors confident_mean and its observed MATH benefit;
+        # a low fraction favors the ordinary mean to limit domination by a few noisy predictions.
         weights = [abs(x - 0.5) * 2 for x in xs]
         wsum = sum(weights)
         conf_frac = sum(1 for w in weights if w > 1e-9) / len(weights)
@@ -196,8 +188,8 @@ def aggregate(step_scores, how):
     return {"min": mn, "mean": mu, "last": lst, "hybrid": (mn + mu) / 2}[how]
 
 def combine_with_plan(step_agg, plan_score, mode, weight):
-    """把(逐步聚合后的)step_agg和该候选的plan_score后处理组合成最终链分。
-    mode='none' 时忽略 plan_score (向后兼容/baseline消融)。"""
+    """Combine an aggregated step score and candidate plan score into a final score.
+    mode='none' ignores plan_score for backward compatibility and step-only ablation."""
     if mode == "none" or plan_score is None:
         return step_agg
     if mode == "multiply":
@@ -205,14 +197,14 @@ def combine_with_plan(step_agg, plan_score, mode, weight):
     if mode == "weighted":
         return (1 - weight) * step_agg + weight * plan_score
     if mode == "plan_trust":
-        # plan_score预测=0.5时已验证是"犹豫偷懒"(60.4%其实是GOOD), 不是诚实信号
-        # (跟step_score的0.5性质不同) —— 这里按plan_score自己离0.5多远来决定信任度:
-        # plan_score越confident(离0/1越近)越听它的; 越犹豫越退回去只信step_agg自己的判断
+        # Earlier diagnostics found many plan_score=0.5 predictions were actually GOOD (60.4%).
+        # Use the plan score distance from 0.5 as its confidence: confident values receive more trust,
+        # whereas uncertain values defer to the aggregated step score.
         trust = abs(plan_score - 0.5) * 2
         return trust * plan_score + (1 - trust) * step_agg
     raise ValueError(f"unknown plan_combine mode: {mode}")
 
-# ===================== 打分: ours (生成式, 单分数 或 双分数) =====================
+# ===================== Scoring: generative PRM, single or dual scores =====================
 def score_ours(by_prob, problems, args):
     from vllm import LLM, SamplingParams
     from transformers import AutoTokenizer
@@ -255,7 +247,7 @@ def score_ours(by_prob, problems, args):
     outs = llm.generate(prompts, sp)
 
     step_score = defaultdict(dict)
-    plan_score_raw = defaultdict(list)   # (prob_idx,tpos) -> [模型对该候选每步给出的plan_score估计]
+    plan_score_raw = defaultdict(list)   # (prob_idx, tpos) -> per-step plan-score predictions for that candidate.
     parse_fail = 0; parse_fail_plan = 0
     fail_samples = []
     for (p, tpos, i), o in zip(index, outs):
@@ -282,13 +274,13 @@ def score_ours(by_prob, problems, args):
     for (p, tpos, i) in skipped_long:
         step_score[(p, tpos)][i] = None
 
-    # 每个候选的 plan_score: 取该候选所有步的估计均值 (单次估计噪声大, 平均更稳)
-    # 同时额外存一份"只看第一步"的估计(plan_score_raw里第0个元素) —— index按
-    # i从0开始升序构建, vLLM按输入顺序返回输出, 所以列表第一个元素必然对应第一步,
-    # 不会跟其他步骤错位。这部分计算本来就在算均值的过程里发生过, 只是算完就被
-    # 扔掉了, 现在顺手存下来, 几乎不增加额外开销, 用于诊断"早期(只看第一步)的
-    # plan_score判断力, 跟全程平均后的判断力比, 掉了多少" —— 这是验证"能不能在
-    # 执行完之前就提前用plan_score剪枝"这件事的前提, 不是给现有BoN流程用的。
+    # Average the per-step estimates for each candidate to reduce prediction noise.
+    # Also retain the first-step estimate (element zero of plan_score_raw) for early-feedback diagnostics.
+    # Prompts are constructed in ascending step order and vLLM returns them in input order,
+    # so the first stored estimate corresponds to the first step.
+    # These predictions are already computed for the mean; retaining the first adds negligible overhead.
+    # It lets us compare early plan discrimination with the full-trajectory mean as a prerequisite
+    # for studying pruning before execution completes; it is separate from the existing BoN selection.
     plan_score_by_traj = {}
     plan_score_step0_by_traj = {}
     if args.dual_score:
@@ -300,7 +292,7 @@ def score_ours(by_prob, problems, args):
                   f"(不计入主parse_fail, 该候选plan_score回退用0.5中性值)")
     return step_score, parse_fail, plan_score_by_traj, plan_score_step0_by_traj
 
-# ===================== 打分: scalar (打分头 PRM) =====================
+# ===================== Scoring: scalar-head PRM =====================
 def score_scalar(by_prob, problems, args):
     import torch
     from transformers import AutoModel, AutoTokenizer
@@ -313,7 +305,7 @@ def score_scalar(by_prob, problems, args):
     def _scalar_step_scores(problem, plan, steps):
         sys = "Please reason step by step, and put your final answer within \\boxed{}."
         chunks = [f"[{s['claimed']}] {s['code']}\n{s['exec']}" for s in steps]
-        # [实验] 把 plan 作为上下文拼到题目后面 (开头一次, 不在每步重复)
+        # [Experiment] Append the plan to the problem once as context, without repeating it at every step.
         plan_txt = ""
         if plan:
             plan_lines = "\n".join(
@@ -321,7 +313,7 @@ def score_scalar(by_prob, problems, args):
             plan_txt = "\n\nPlan:\n" + plan_lines
         convo = [
             {"role": "system", "content": sys},
-            {"role": "user", "content": problem + plan_txt},   # plan 拼在题目后
+            {"role": "user", "content": problem + plan_txt},   # Append the plan after the problem.
             {"role": "assistant", "content": (SEP).join(chunks) + SEP},
         ]
         ids = tok.apply_chat_template(convo, tokenize=True, return_tensors="pt").to(model.device)
@@ -349,7 +341,7 @@ def score_scalar(by_prob, problems, args):
         if done % 50 == 0: print(f"{tag}[scalar] {done}/{total} candidates scored")
     return step_score, parse_fail, {}, {}
 
-# ===================== 打分: skywork =====================
+# ===================== Scoring: Skywork =====================
 def score_skywork(by_prob, problems, args):
     import sys
     import torch
@@ -394,10 +386,10 @@ def score_skywork(by_prob, problems, args):
         if done % 50 == 0: print(f"{tag}[skywork] {done}/{total} candidates scored")
     return step_score, parse_fail, {}, {}
 
-# ===================== BoN 指标 =====================
+# ===================== Best-of-N metrics =====================
 ALL_HOWS = ["min", "mean", "last", "hybrid", "confident_mean", "adaptive_mean"]
-ALL_COMBINES = ["none", "weighted", "multiply", "plan_trust"]   # none=baseline, weighted=GPT方案A, multiply=GPT方案B, plan_trust=新增
-WEIGHT_SWEEP = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7]   # v6实测mean行在0.2->0.5单调递增没见顶, 往上扩
+ALL_COMBINES = ["none", "weighted", "multiply", "plan_trust"]   # none=baseline; weighted=weighted sum; multiply=product; plan_trust=confidence-based combination.
+WEIGHT_SWEEP = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7]   # Earlier v6 mean-aggregation results rose from weight 0.2 to 0.5, so extend the sweep upward.
 
 def bon_from_scores(by_prob, step_score, plan_score_by_traj=None,
                     plan_combine="none", plan_weight=0.3, hows=None):
@@ -448,11 +440,10 @@ def bon_from_scores(by_prob, step_score, plan_score_by_traj=None,
     return res, pass1_sum/n_prob, oracle_hit/n_prob, per_problem, HOWS, diag
 
 def compute_bon_matrix(by_prob, step_score, plan_score_by_traj=None, weight_sweep=None):
-    """4(聚合)×(1 none + len(weight_sweep)个weighted权重 + 1 multiply) 矩阵。
-    之前的版本把weighted的权重锁死在单个值上, 这里改成扫一组权重网格, 因为
-    weighted本身的效果对权重选多少很敏感 (我们已经验证过: 同一个例子里
-    weight=0.5排序是错的, weight=0.3排序是对的) —— 不该只测一个随手取的点。
-    复用同一份 aggregate() 结果, 纯算术, 不需要重新跑模型。"""
+    """Evaluate the aggregation-by-combination grid across the requested weight sweep.
+    Earlier checks showed that a ranking can change between weights 0.3 and 0.5,
+    so expose the weight grid instead of fixing one arbitrary value. This reuses
+    aggregate() results and requires no additional model inference."""
     plan_score_by_traj = plan_score_by_traj or {}
     weight_sweep = weight_sweep or WEIGHT_SWEEP
     n_prob = len(by_prob)
@@ -480,7 +471,7 @@ def compute_bon_matrix(by_prob, step_score, plan_score_by_traj=None, weight_swee
             elif col == "multiply":
                 mode, w = "multiply", 0.0
             elif col == "plan_trust":
-                mode, w = "plan_trust", 0.0   # plan_trust不需要weight, 由plan_score自身置信度决定
+                mode, w = "plan_trust", 0.0   # plan_trust requires no fixed weight; the plan-score confidence determines its influence.
             else:
                 mode, w = "weighted", float(col.split("w=")[1].rstrip(")"))
             hit = 0
@@ -498,14 +489,11 @@ def compute_bon_matrix(by_prob, step_score, plan_score_by_traj=None, weight_swee
     return matrix, pass1_sum/n_prob, oracle_hit/n_prob, columns
 
 def compute_auc(scores_correct, scores_wrong):
-    """AUC = P(随机一条正确链分数 > 随机一条错误链分数), 用排序+二分实现,
-    跟sklearn.metrics.roc_auc_score在二分类下数学等价(并列按0.5计)。
-    这是个跟BoN准确率完全不同的问题: BoN准确率混杂了'打分准不准'和
-    '挑选/排序/投票这套策略本身合不合理'两件事; AUC只看'分数本身有没有把
-    正确链排在错误链前面', 跟下游具体怎么用这个分数(投票/排序/剪枝)完全
-    解耦 —— majority voting这个外部基线没有'分数'这个概念, 没法直接套用
-    AUC, 所以AUC不是用来跟majority直接比大小的, 是用来单独回答'PRM自己
-    打分这件事做得怎么样'这个问题, 跟majority赢不赢是两件不绑定的事。"""
+    """Compute P(correct-chain score > incorrect-chain score), counting ties as 0.5.
+    The sorting/binary-search implementation matches binary sklearn ROC AUC.
+    AUC evaluates discrimination separately from candidate ranking or voting policy.
+    Majority voting supplies no comparable chain-level score and is not an AUC
+    baseline; a selector's BoN accuracy is a separate downstream measurement."""
     import bisect
     n_c, n_w = len(scores_correct), len(scores_wrong)
     if n_c == 0 or n_w == 0:
@@ -519,8 +507,8 @@ def compute_auc(scores_correct, scores_wrong):
     return total / (n_c * n_w)
 
 def compute_auc_matrix(by_prob, step_score, plan_score_by_traj=None, weight_sweep=None):
-    """跟compute_bon_matrix同一套(how x combine)网格, 每个格子算AUC而不是
-    BoN准确率, 方便直接对照: 同一个格子, 准确率高的是不是AUC也高。"""
+    """Compute AUC on the same aggregation-by-combination grid as compute_bon_matrix.
+    This supports comparing discrimination with BoN accuracy for each setting."""
     plan_score_by_traj = plan_score_by_traj or {}
     weight_sweep = weight_sweep or WEIGHT_SWEEP
     step_agg_cache = {how: {} for how in ALL_HOWS}
@@ -553,9 +541,9 @@ def compute_auc_matrix(by_prob, step_score, plan_score_by_traj=None, weight_swee
     return matrix, columns
 
 def compute_plan_score_alone_auc(by_prob, plan_score_by_traj):
-    """单独看plan_score自己(完全不掺step_score)的判别力 —— 矩阵里的'none'列
-    是step_score自己不掺plan_score, 这里反过来, 是plan_score自己不掺step_score,
-    两者对照能看出两个维度各自的判别力分别有多少。"""
+    """Measure discrimination from plan_score alone, excluding step_score.
+    This complements the matrix's mode='none' column, which uses only step scores,
+    and exposes the discriminative contribution of each component."""
     sc_correct, sc_wrong = [], []
     for prob_idx, cand in by_prob.items():
         for tpos, t in enumerate(cand):
@@ -619,9 +607,9 @@ def print_matrix_report(matrix, pass1, oracle, columns):
 
 # ===================== majority voting =====================
 def bon_weighted_vote(by_prob, step_score, plan_score_by_traj, weight_sweep=None):
-    """PRM加权投票: 按最终答案分组(跟bon_majority同一套分组逻辑, 保证跟那个
-    majority基线可比), 组内对所有候选的PRM最终分数求和, 选总分最高的答案组 ——
-    不是选票数最多的组。扫一遍跟矩阵同样的how×combine网格, 报告其中最好的组合。"""
+    """Group candidates by final answer, sum PRM chain scores, and select the top group.
+    Answer grouping matches bon_majority for comparability. Evaluate the same
+    aggregation-by-combination grid and report its best configuration."""
     plan_score_by_traj = plan_score_by_traj or {}
     weight_sweep = weight_sweep or WEIGHT_SWEEP
     n_prob = len(by_prob)
@@ -641,7 +629,7 @@ def bon_weighted_vote(by_prob, step_score, plan_score_by_traj, weight_sweep=None
             hit = 0
             for prob_idx, cand in by_prob.items():
                 groups = defaultdict(float)
-                rep = {}   # answer -> 任意一条该答案候选(取correct标记用)
+                rep = {}   # Map each answer to one representative candidate to retrieve its correctness flag.
                 for tpos, t in enumerate(cand):
                     ans = t.get("answer")
                     if ans is None:
@@ -678,7 +666,7 @@ def bon_majority(by_prob):
                             "vote_winner_hit": int(h)})
     return hit, pass1_sum/n_prob, oracle_hit/n_prob, per_problem
 
-# ===================== 分片结果的保存/加载 (数据并行用) =====================
+# ===================== Save/load shard results for data-parallel evaluation =====================
 def save_shard(path, step_score, parse_fail, covered_probs, plan_score_by_traj=None,
               plan_score_step0_by_traj=None, score_scheme=None):
     data = {
@@ -764,7 +752,7 @@ def main():
     ap.add_argument("--max_gen", type=int, default=400)
     ap.add_argument("--step_sep", default="<extra_0>")
     ap.add_argument("--repetition_penalty", type=float, default=1.15)
-    # ---- v5 双分数 ----
+    # ---- Dual scores introduced in v5 ----
     ap.add_argument("--dual_score", action="store_true",
                     help="配合v5模型: 解析<plan_score>/<step_score>双tag, 而非旧版<score>")
     ap.add_argument("--score_scheme", choices=list(INSTRUCTION_DUAL_VARIANTS.keys()), default=None,
@@ -776,7 +764,7 @@ def main():
                     help="如何把plan_score组合进最终链分 (仅--dual_score时生效)")
     ap.add_argument("--plan_weight", type=float, default=0.3,
                     help="weighted模式下plan_score的权重 (0-1)")
-    # ---- 数据并行分片 ----
+    # ---- Data-parallel sharding ----
     ap.add_argument("--num_shards", type=int, default=1)
     ap.add_argument("--shard_id", type=int, default=0)
     ap.add_argument("--shard_glob", default=None)
@@ -889,7 +877,7 @@ def main():
         print(f"\n  saved -> {args.out}")
         return
 
-    # ---------------- ours/scalar/skywork: 按需分片 ----------------
+    # ---------------- Shard ours/scalar/Skywork evaluation as requested ----------------
     if args.num_shards > 1:
         by_prob = {k: v for k, v in by_prob_full.items() if k % args.num_shards == args.shard_id}
         if not by_prob:

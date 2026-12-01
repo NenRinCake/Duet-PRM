@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# run_prm_sft.sh — 一键: 校验数据 -> 注册到 LLaMA-Factory -> 启动 8卡 SFT
-# 用法: bash run_prm_sft.sh /path/to/Duet-PRM/LLaMA-Factory
-# 必填环境变量: SFT_DATA、MODEL、OUTPUT_DIR
+# run_prm_sft.sh: validate data, register it with LLaMA-Factory, and launch eight-GPU SFT.
+# Usage: bash run_prm_sft.sh /path/to/Duet-PRM/LLaMA-Factory
+# Required environment variables: SFT_DATA, MODEL, OUTPUT_DIR.
 set -euo pipefail
 
 LF_DIR="${1:?用法: bash run_prm_sft.sh <LLaMA-Factory根目录>}"
@@ -55,9 +55,9 @@ echo "==> [2/4] token 长度速查 (确认 cutoff_len 够用)"
 #     L.sort(); n=len(L)
 #     print(f"  min {L[0]} | median {L[n//2]} | p95 {L[int(n*0.95)]} | max {L[-1]}")
 #     over=sum(x>8192 for x in L)
-#     print(f"  超过 8192 的样本: {over}/{n}" + ("  <-- 考虑增大 cutoff_len 或截断历史" if over else "  (OK)"))
+#     print(f"  Samples longer than 8192: {over}/{n}" + ("  <-- consider increasing cutoff_len or truncating history" if over else "  (OK)"))
 # except Exception as e:
-#     print("  跳过 token 统计:", e)
+#     print("  Token statistics skipped:", e)
 # PY
 
 echo "==> [3/4] 注册数据集到 $LF_DIR/data/dataset_info.json"

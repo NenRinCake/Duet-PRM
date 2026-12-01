@@ -22,9 +22,9 @@ Trajectory coordinates (saved in output):
   plan_idx : which plan of that problem (0..M-1)
   exec_idx : which execution of that plan (0..N-1)
 
-v1.1 改动: 执行输出超过 MAX_OUT_LEN 时不再硬切(会产生语法不完整的半成品符号
-表达式, 拖慢/卡死下游 sympy 验证), 改为整条标记该轨迹终止、且在最终写盘时
-整条跳过, 不出现在 trajectories.jsonl 里。
+v1.1 change: if execution output exceeds MAX_OUT_LEN, terminate the trajectory
+and omit it from trajectories.jsonl instead of truncating the output string.
+Incomplete symbolic expressions could otherwise slow or stall SymPy verification.
 """
 import argparse, json, re, subprocess, sys, tempfile, textwrap
 from collections import defaultdict
@@ -117,7 +117,7 @@ SANDBOX = textwrap.dedent("""\
         import traceback; traceback.print_exc()
 """)
 
-# >>> 改动1: 常量提到模块级, 不再在 run_code 内硬切, 只返回原始 out
+# Keep the output-length threshold at module scope; run_code returns the complete raw output.
 MAX_OUT_LEN = 3000
 
 def run_code(prev_codes, cur_code, timeout=15):
@@ -132,7 +132,7 @@ def run_code(prev_codes, cur_code, timeout=15):
         out = "[timeout]"
     finally:
         os.unlink(path)
-    return out if out else "[no output]"   # 不再 out[:3000], 超长判断挪到调用处
+    return out if out else "[no output]"   # Output truncation is checked by the caller instead of slicing out[:3000] here.
 
 # ----------------------------- parsing --------------------------------------
 STEP_RE   = re.compile(r"<step>(.*?)</step>", re.DOTALL)
@@ -249,18 +249,18 @@ def main():
                           "prefix": base, "assistant": "", "steps": [],
                           "answer": None, "fmt_bad": 0, "done": False})
 
-    # 长度安全阈值: 留出本轮即将生成的max_tokens, 再留一点余量给tokenize误差/特殊token。
-    # 防止某条轨迹累积文本顶到模型硬上限时, vLLM把整批正常轨迹一起带崩。
+    # Reserve this round's max_tokens plus a margin for tokenizer differences and special tokens.
+    # Prevent an overlong trajectory from causing vLLM to fail the entire otherwise valid batch.
     MAX_PROMPT_TOKENS = args.max_model_len - step_sp.max_tokens - 64
 
     for rnd in range(args.max_steps):
         active = [t for t in trajs if not t["done"]]
         if not active: break
 
-        # 提前用tokenizer量长度, 超限的直接标记成done(不设answer, 自然落进现有的
-        # "answer is None -> correct=None -> censored"统计口径, 跟max_steps用完
-        # 没收敛是同一类情况, 不需要新字段) —— 关键是从这一批要发给vLLM的prompt里
-        # 摘除掉, 不让vLLM看到它, 这样它不会拖累同批次其他正常轨迹。
+        # Measure prompt length first and finish over-budget trajectories without an answer.
+        # They follow the existing answer=None -> correct=None -> censored accounting,
+        # just like trajectories that do not converge before max_steps.
+        # Remove them from the pending vLLM batch so they do not disrupt other trajectories.
         safe, too_long = [], 0
         for t in active:
             text = t["prefix"] + t["assistant"]
@@ -278,7 +278,7 @@ def main():
         outs = llm.generate([t["prefix"] + t["assistant"] for t in active], step_sp)
 
         # print(outs[0].outputs[0].text)
-        # 先做纯CPU解析(快): 分流出"已答完/格式坏/需跑代码"三类
+        # Parse on CPU first, separating completed answers, malformed outputs, and code-execution requests.
         to_run = []   # (traj, step_dict, prev_codes)
         for t, o in zip(active, outs):
             chunk = o.outputs[0].text
@@ -293,11 +293,11 @@ def main():
             prev = [s["code"] for s in t["steps"]]
             to_run.append((t, st, prev))
 
-        # 并行执行代码(慢的部分: 每次起子进程跑sympy), 带进度条。
-        # 不同轨迹互相独立, 故按轨迹级并行安全; 单条轨迹内仍按序(prev已固定)。
-        # >>> 改动2: 检测超长输出, 标记该轨迹终止(done=True), 不再产出半成品
-        # 语法不完整的字符串。这条轨迹会正常落入 correct=None(截断)统计口径,
-        # 但最终写盘时会被整体跳过(见文件末尾的过滤逻辑)。
+        # Execute independent trajectories in parallel, with a progress bar, using a SymPy subprocess per call.
+        # Steps within each trajectory remain sequential because the preceding code history is fixed.
+        # Detect oversized outputs and finish the trajectory instead of creating a truncated,
+        # syntactically incomplete output string. It initially follows correct=None accounting,
+        # then is omitted entirely by the final write-time filter below.
         def _exec(item):
             t, st, prev = item
             out = run_code(prev, st["code"])
@@ -319,11 +319,11 @@ def main():
                     t["assistant"] += st["raw"] + f"\n<output>\n{st['exec']}\n</output>\n"
         print(f"round {rnd+1}: {sum(t['done'] for t in trajs)}/{len(trajs)} done")
 
-        # 每轮增量保存checkpoint, 覆盖写(不是追加), 只留最新一轮的快照。
-        # 动机: 这次崩溃证明了一旦中途失败(不管是这次的长度问题, 还是以后任何
-        # 别的原因), 之前跑完的轮次会随着进程一起全部丢失 —— 加上这一步, 下次
-        # 哪怕中途崩了, 至少能从最近一轮的快照里把已经做完的部分捞回来,
-        # 不需要从0开始重新跑。
+        # Overwrite the checkpoint after every round, retaining the latest incremental snapshot.
+        # If generation fails midway because of a length limit or another error, completed rounds
+        # would otherwise disappear with the process. This snapshot retains the completed work
+        # from the most recent round for recovery after a crash,
+        # avoiding the need to regenerate everything from the beginning.
         ckpt_path = os.path.join(args.out, "trajectories.ckpt.jsonl")
         with open(ckpt_path, "w") as f:
             for t in trajs:
@@ -393,7 +393,7 @@ def main():
                 + f"/t={l['trunc_rate']:.2f}" for l in labs)
             print(f"  prob {prob_idx}: [{qstr}] -> {tag}")
 
-    # >>> 改动3(写盘过滤): 跳过任何含超长输出 step 的轨迹, 不写进 trajectories.jsonl
+    # Write-time filter: omit trajectories containing any oversized step output from trajectories.jsonl.
     out = os.path.join(args.out, "trajectories.jsonl")
     n_discarded = 0
     with open(out, "w") as f:

@@ -1,30 +1,16 @@
-r"""
-verifier.py — 答案验证器（Qwen2.5-Math 风格 math_equal 为主力判等）
+"""Self-contained mathematical-answer verifier using Qwen2.5-Math-style equality.
 
-判等逻辑取自 Qwen2.5-Math 官方评测脚本的 math_equal,对数学答案的边界情况
-(百分比、数值近似、矩阵、区间/列表、方程、选择题、括号归一化)覆盖最全。
+Support numeric approximation, percentages, matrices, intervals/lists, equations,
+multiple-choice answers, and bracket normalization. The public interfaces are
+is_correct(pred, gold) and extract_final_answer(text). A project with the full
+upstream evaluator can instead import its math_equal implementation.
 
-本文件自包含:
-  - 若项目里已有 Qwen 的完整脚本,可改成 `from qwen_math_eval import math_equal`;
-  - 否则直接用本文件内补全的 math_equal + 所有辅助函数,开箱即用。
-
-对外接口:
-  is_correct(pred, gold) -> bool        # 判答案等价(默认开 timeout 防 sympy 卡死)
-  extract_final_answer(text) -> str     # 从一段文本里抽最后一个 \boxed{...}
-
-== 本版改动 (v2) ==
-  1) is_correct 入口新增 _normalize_answer: 剥 \left/\right(及 \big 系),
-     统一 unicode 数学符号 (π→pi, √→sqrt, ×·→*, ÷→/, −→-)。
-     这些是纯排版/字符层归一, 不改变数学含义, 修复:
-       pred "(3, pi/2)"  vs gold "\\left( 3, \\frac{\\pi}{2} \\right)"  的假阴性
-       (元组逐元素分支因 gold 以 \\left( 开头而匹配不上)。
-  2) _parse_any 新增第三级 fallback: 常规解析失败后, 用 sympy 的
-     implicit_multiplication_application 重试。只在原本必判 False 的
-     不可解析串上生效, 修复:
-       pred "3*sqrt(13)" vs gold "3\\sqrt{13}" (清洗后 "3sqrt(13)" 无乘号解析失败)。
-  3) 自测新增上述两类用例 + 反例守卫 (确保没引入假阳性)。
-  明确不做: 从整句话里抽答案表达式 (误抽风险, 维持原行为)。
-"""
+Version 2 normalizes LaTeX delimiters, formatting commands, and Unicode math
+characters before comparison. It also retries parsing with implicit
+multiplication for expressions such as 3sqrt(13). Included checks cover these
+normalization/parsing cases and negative examples. Arbitrary prose is not
+searched for answer expressions because such extraction could match unrelated
+values. Symbolic checks use a timeout to limit stalled simplification."""
 
 import re
 import signal
@@ -41,7 +27,7 @@ from sympy.parsing.latex import parse_latex
 
 
 # ===========================================================================
-# 超时保护:symbolic_equal 用 sympy,某些式子会卡死,必须能打断。
+# Timeout protection: symbolic_equal may stall during SymPy simplification.
 # ===========================================================================
 class _TimeoutError(Exception):
     pass
@@ -52,7 +38,7 @@ def _handler(signum, frame):
 
 
 def call_with_timeout(func, *args, timeout: int = 5, **kwargs):
-    """在 timeout 秒内执行 func,超时返回 False。仅在主线程/Unix 下用 signal。"""
+    """Run func with a timeout; return False on timeout or error. Uses signals on the Unix main thread."""
     try:
         signal.signal(signal.SIGALRM, _handler)
         signal.alarm(timeout)
@@ -68,10 +54,10 @@ def call_with_timeout(func, *args, timeout: int = 5, **kwargs):
 
 
 # ===========================================================================
-# 数值相关辅助
+# Numeric helpers.
 # ===========================================================================
 def parse_digits(num):
-    """把字符串解析成 float,支持百分号和千分位逗号。失败返回 None。"""
+    """Parse a float, supporting percentages and thousands separators; return None on failure."""
     num = str(num).replace(",", "")
     try:
         return float(num)
@@ -88,20 +74,20 @@ def parse_digits(num):
 
 
 def is_digit(num):
-    """能否解析成数字。"""
+    """Return whether a string can be parsed as a number."""
     return parse_digits(num) is not None
 
 
 def numeric_equal(prediction: float, reference: float) -> bool:
-    """数值近似相等(相对容差),用于浮点比较。"""
+    """Compare floating-point values using the configured relative tolerance."""
     return abs(prediction - reference) <= 1e-4 * max(1.0, abs(reference))
 
 
 # ===========================================================================
-# 字符串/格式归一化辅助
+# String and formatting normalization.
 # ===========================================================================
 def choice_answer_clean(pred: str):
-    """从模型输出里清洗出选择题答案字母(A-E)。"""
+    """Extract a multiple-choice answer letter A-E from model output."""
     pred = str(pred).strip().strip(".").rstrip("/").strip()
     tmp = re.findall(r"\b(A|B|C|D|E)\b", pred.upper())
     if tmp:
@@ -110,7 +96,7 @@ def choice_answer_clean(pred: str):
 
 
 def str_to_pmatrix(s: str) -> str:
-    """把形如 {a,b;c,d} 的串转成 pmatrix 形式(简化处理)。"""
+    """Convert a simplified {a,b;c,d} matrix representation to a LaTeX pmatrix."""
     s = s.strip()
     if s.startswith("{") and s.endswith("}"):
         s = s[1:-1]
@@ -120,11 +106,9 @@ def str_to_pmatrix(s: str) -> str:
 
 
 def _normalize_answer(s: str) -> str:
-    """(v2 新增) 纯排版/字符层归一, 不改变数学含义:
-       - 剥 \\left \\right 及 \\big/\\Big/\\bigg/\\Bigg(l/r) 定界指令
-       - 剥 \\! \\, \\; \\: 间距符
-       - unicode 数学符号 -> ascii: π→pi, √→sqrt(...), ×·→*, ÷→/, −→-
-    """
+    """Normalize formatting and Unicode math characters before answer comparison.
+    Remove scalable delimiters and spacing commands, and map mathematical Unicode
+    characters to their ASCII/SymPy representations."""
     if s is None:
         return s
     s = str(s)
@@ -147,23 +131,23 @@ def _normalize_answer(s: str) -> str:
 
 
 # ===========================================================================
-# 符号判等
+# Symbolic equivalence.
 # ===========================================================================
 def _clean_latex(s: str) -> str:
-    """把常见 LaTeX 写法清成可 sympify 的形式(antlr 不可用时的兜底)。"""
+    """Convert common LaTeX notation into sympifiable text when the ANTLR parser is unavailable."""
     s = s.strip().strip("$").strip()
     s = s.replace(r"\left", "").replace(r"\right", "")
     s = s.replace(r"\!", "").replace(r"\,", "").replace("\\ ", "")
     s = s.replace(r"\times", "*").replace(r"\cdot", "*").replace(r"\div", "/")
     s = s.replace(r"\pi", "pi")
-    for _ in range(3):  # \frac{a}{b} -> ((a)/(b)),处理嵌套
+    for _ in range(3):  # Convert nested \frac{a}{b} expressions to ((a)/(b)).
         s = re.sub(r"\\d?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"((\1)/(\2))", s)
     s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"sqrt(\1)", s)
     s = re.sub(r"\\sqrt\s*(\w+)", r"sqrt(\1)", s)
     s = s.replace(r"\sqrt", "sqrt")
     s = s.replace("^", "**")
     s = s.replace("{", "(").replace("}", ")")
-    s = re.sub(r"\\[a-zA-Z]+", "", s)  # 删掉残余的 \command
+    s = re.sub(r"\\[a-zA-Z]+", "", s)  # Remove remaining LaTeX commands.
     return s
 
 
@@ -171,12 +155,12 @@ _IMPLICIT = standard_transformations + (implicit_multiplication_application,)
 
 
 def _parse_any(s: str):
-    """1) 仅当串含反斜杠(真 LaTeX)才走 parse_latex —— antlr 在场时会把
-       ascii 串如 '3*sqrt(13)'、'pi/2' "成功"误解析成 3*s*q*r*t*(13)、p*i/2,
-       且因解析成功而短路后面所有 fallback,必须挡在门外;
-       2) 清洗后 parse_expr; 3) sympify; 4) 隐式乘法重试。"""
+    """Parse genuine LaTeX only when the input contains a backslash.
+    ANTLR can otherwise misread ASCII forms such as 3*sqrt(13) or pi/2 as products
+    of single-letter symbols. Then try cleaned parse_expr, sympify, and implicit
+    multiplication, in that order."""
     s = str(s).strip()
-    if "\\" in s:                     # gold 这类真 LaTeX 照旧走 antlr(最准)
+    if "\\" in s:                     # Use the ANTLR LaTeX parser for genuine LaTeX inputs.
         try:
             return parse_latex(s)
         except Exception:
@@ -190,18 +174,18 @@ def _parse_any(s: str):
         return sympy.sympify(cleaned)
     except Exception:
         pass
-    try:                              # 隐式乘法 fallback: 救 '3sqrt(13)' 这类
+    try:                              # Implicit-multiplication fallback for expressions such as 3sqrt(13).
         return parse_expr(cleaned, transformations=_IMPLICIT, evaluate=True)
     except Exception:
         return None
 
 
 def symbolic_equal(a: str, b: str) -> bool:
-    """两个字符串是否符号等价。"""
+    """Return whether two strings represent symbolically equivalent expressions."""
     ea, eb = _parse_any(a), _parse_any(b)
     if ea is None or eb is None:
         return False
-    # antlr 把 \pi 解析成 Symbol('pi') 而非 π 常量, 在唯一入口统一替换
+    # ANTLR parses LaTeX pi as Symbol("pi"); normalize it to the mathematical constant here.
     try:
         ea = ea.subs(sympy.Symbol('pi'), sympy.pi)
         eb = eb.subs(sympy.Symbol('pi'), sympy.pi)
@@ -230,7 +214,7 @@ def symbolic_equal_process(a, b):
 
 
 # ===========================================================================
-# 主判等函数(Qwen2.5-Math 风格)
+# Main mathematical-equivalence function in the Qwen2.5-Math style.
 # ===========================================================================
 def math_equal(
     prediction: Union[bool, float, str],
@@ -239,12 +223,9 @@ def math_equal(
     is_close: bool = True,
     timeout: bool = True,
 ) -> bool:
-    """
-    数学答案精确匹配,当且仅当:
-      1. 数值相等:都能转 float 且相等(支持百分比、近似)
-      2. 符号相等:都能转 sympy 表达式且等价
-    另处理:选择题、矩阵、区间/列表、方程式、括号归一化。
-    """
+    """Compare mathematical answers numerically or symbolically.
+    Also handle multiple-choice answers, matrices, intervals/lists, equations,
+    and bracket normalization."""
     if prediction is None or reference is None:
         return False
     if str(prediction).strip().lower() == str(reference).strip().lower():
@@ -252,7 +233,7 @@ def math_equal(
     if reference in ["A", "B", "C", "D", "E"] and choice_answer_clean(prediction) == reference:
         return True
 
-    # 1) 数值相等
+    # 1) Numeric equality.
     try:
         if is_digit(prediction) and is_digit(reference):
             p = parse_digits(prediction)
@@ -278,7 +259,7 @@ def math_equal(
     if not prediction and prediction not in [0, False]:
         return False
 
-    # 2) 符号相等
+    # 2) Symbolic equality.
     reference = str(reference).strip()
     prediction = str(prediction).strip()
 
@@ -353,7 +334,7 @@ def math_equal(
 
 
 # ===========================================================================
-# 答案抽取(从一段文本里取最后一个 \boxed{...},处理嵌套花括号)
+# Extract the final \boxed{...} expression, supporting nested braces.
 # ===========================================================================
 def extract_final_answer(text: str) -> Optional[str]:
     if not text:
@@ -375,39 +356,36 @@ def extract_final_answer(text: str) -> Optional[str]:
 
 
 # ===========================================================================
-# 对外主接口
+# Public interfaces.
 # ===========================================================================
 def _strip_units(s: str) -> str:
-    """
-    剥离答案里的单位、货币符号、\\text{...} 等"非数学"修饰,
-    避免 '180' vs '180\\text{ miles}'、'30' vs '\\$30' 这种被误判为不等。
-    """
+    """Remove unit labels, currency symbols, and textual decorations from answers.
+    This supports comparisons such as 180 versus 180 miles and 30 versus $30."""
     if s is None:
         return s
     s = str(s).strip()
-    # 去掉 \text{...} / \mbox{...} (单位多写在这里面)
+    # Remove \text{...} / \mbox{...}, which commonly contain units.
     s = re.sub(r"\\(?:text|mbox|mathrm|textrm)\s*\{[^{}]*\}", "", s)
-    # 去掉货币符号 \$ $ ￥ 等
+    # Remove currency symbols.
     s = s.replace(r"\$", "").replace("$", "").replace("￥", "").replace("%","")
-    # 去掉 \! \, 等间距符
+    # Remove LaTeX spacing commands.
     s = re.sub(r"\\[!,;:]", "", s)
-    # 去掉末尾的纯单位词(miles, dollars, cm, square centimeters 等英文单位)
+    # Remove trailing alphabetic unit descriptions, such as miles, dollars, cm, or square centimeters.
     s = re.sub(r"\s*(square|cubic)?\s*[a-zA-Z]+\.?\s*$", lambda m: "" if not re.search(r"\d", m.group(0)) else m.group(0), s)
     return s.strip()
 
 
 def is_correct(pred: str, gold: str) -> bool:
-    """判 pred 与 gold 是否数学等价(默认开 timeout 防卡死)。
-    v2: 入口先做排版/unicode归一 (_normalize_answer), 再按原流程比;
-    不等时, 剥离单位/货币/\\text 后再比一次。
-    """
+    """Compare prediction and reference with timeout protection.
+    Normalize formatting/Unicode, compare directly, and then retry after removing
+    unit labels, currency symbols, and textual decorations."""
     if pred is None or gold is None:
         return False
     p, g = _normalize_answer(pred), _normalize_answer(gold)
-    # 1) 归一后按原样比
+    # 1) Compare normalized answers directly.
     if math_equal(p, g, timeout=True):
         return True
-    # 2) 剥单位后再比(救 '180' vs '180 miles' 这类)
+    # 2) Retry after unit removal, for example 180 versus 180 miles.
     ps, gs = _strip_units(p), _strip_units(g)
     if (ps != p or gs != g) and ps and gs:
         if math_equal(ps, gs, timeout=True):
@@ -444,7 +422,7 @@ if __name__ == "__main__":
         (r"\frac{3}{6}", "0.5"),
         ("50\\%", "0.5"),
         ("x=3", "3"),
-        # ---- v2 新增: 本轮修复的两类 ----
+        # ---- v2 cases: the two normalization/parsing fixes. ----
         ("3*sqrt(13)", r"3\sqrt{13}"),
         ("(3, pi/2)", r"\left( 3, \frac{\pi}{2} \right)"),
         ("(3, π/2)", r"\left( 3, \frac{\pi}{2} \right)"),
@@ -455,7 +433,7 @@ if __name__ == "__main__":
         ("1/2", "1/3"),
         (r"\sqrt{2}", r"\sqrt{3}"),
         ("6", "7"),
-        # ---- v2 新增: 反例守卫 (确保修复没引入假阳性) ----
+        # ---- v2 negative cases guarding against false positives. ----
         ("2*sqrt(13)", r"3\sqrt{13}"),
         ("(3, pi/3)", r"\left( 3, \frac{\pi}{2} \right)"),
         ("(3, pi/2, 0)", r"\left( 3, \frac{\pi}{2} \right)"),

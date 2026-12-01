@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# run_eval_parallel.sh — 数据并行评测: N张卡各自独立打一份模型, 各管1/N的题,
-# 跑完自动合并出最终报告。用于 tp 被模型结构(如 num_key_value_heads)卡住、
-# 或张量并行通信开销让多卡反而不划算的情况 —— 这种"海量短请求批量打分"负载,
-# 数据并行通常比张量并行快得多。
+# run_eval_parallel.sh: data-parallel evaluation with one model replica and 1/N of the problems per GPU.
+# Merge all shards after scoring. Useful when tensor parallelism is limited by model architecture,
+# such as num_key_value_heads, or its communication overhead dominates the many short scoring requests.
+# For this workload, independent data-parallel replicas can be faster than tensor parallelism.
 #
-# 用法: bash run_eval_parallel.sh <mode> <prm_or_-> <traj> <problems> <out> [num_shards]
-#   mode: ours / scalar / skywork  (majority 不用这个脚本, 直接单进程跑, 不吃GPU)
-#   prm_or_-: PRM 权重路径
-#   num_shards: 默认 4 (对应你能用的卡数)
+# Usage: bash run_eval_parallel.sh <mode> <prm_or_-> <traj> <problems> <out> [num_shards]
+#   mode: ours / scalar / skywork; run majority voting directly in one process without a GPU.
+#   prm_or_-: PRM model identifier or checkpoint location.
+#   num_shards: defaults to 4; set it to the available GPU count.
 #
-# v5双分数模型(--dual_score)等新参数, 通过 EXTRA_ARGS 环境变量透传给每个分片
-# 进程和最后的合并步骤, 不需要改这个脚本本身:
+# Pass options such as --dual_score through EXTRA_ARGS to every shard and the final merge.
+# This keeps scoring and merge configuration aligned without editing the launcher.
 #   EXTRA_ARGS="--dual_score" bash run_eval_parallel.sh ours /path/prm-merged-v5 \
 #       runs/eval/trajectories.jsonl /path/test.jsonl runs/eval/bon_v5.json 8
 #
-# 示例(旧版单分数模型):
+# Example with the legacy single-score model:
 #   bash run_eval_parallel.sh ours /path/prm-merged-v2 runs/eval/trajectories.jsonl \
 #       /path/test.jsonl runs/eval/bon_ours_v2.json 4
 set -e
@@ -27,7 +27,7 @@ OUT="${5:?输出文件路径}"
 NUM_SHARDS="${6:-4}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-12288}"
 MAX_GEN="${MAX_GEN:-512}"
-EXTRA_ARGS="${EXTRA_ARGS:-}"   # 例如 "--dual_score" 或 "--dual_score --plan_combine multiply"
+EXTRA_ARGS="${EXTRA_ARGS:-}"   # For example: --dual_score, or --dual_score --plan_combine multiply.
 
 mkdir -p "$(dirname "$OUT")"
 

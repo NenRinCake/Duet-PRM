@@ -1,38 +1,20 @@
-"""
-run_bench_separation.py — 一条龙: 给定一个 bench 的轨迹 jsonl + 一个 PRM,
-直接跑出该 PRM 在这个 bench 上的链级 separation / Cohen's d / AUC。
+"""Score a benchmark's trajectory JSONL and report separation, Cohen's d, and AUC.
 
-省掉"存分片 -> merge"的中间步骤: 内存里打完分直接算指标。
+Compute scores in memory with eval_bon.score_ours/score_scalar/score_skywork,
+then use eval_separation metrics and problem-cluster bootstrap. This module
+orchestrates existing implementations without changing scoring or metrics.
 
-== 复用, 不重复造轮子 ==
-  打分: 直接调 eval_bon.py 的 score_ours / score_scalar / score_skywork
-        (分类格式 --score_scheme、双分数解析都在里面, 口径与 BoN 评测一致)
-  指标: 直接调 eval_separation.py 的 separation / cohen_d / auc + cluster bootstrap
-  => 本文件只是编排, 不碰打分和指标的实现细节。
+Inputs contain one trajectory per line with prob_idx/plan_idx/exec_idx/plan/
+steps/answer/correct fields. Either one or multiple chains per problem work.
+correct=True/False identify outcome groups; correct=None is excluded.
+Provide --problems to score the original question. Without it, the first plan
+description is used as a fallback question and can distort scoring.
 
-== 输入轨迹 ==
-  sample_minimal.py 产出的 jsonl, 每行一条链 (prob_idx/plan_idx/exec_idx/plan/
-  steps/answer/correct/...)。每题一条也行 (N=1), 每题多条也行。
-  必须带 correct 字段 (verifier 终判): correct=True->正确链, False->错误链,
-  None(截断)->自动剔除, 不进任何一类。
-  强烈建议传 --problems (原始题目文件): PRM 输入要用题目原文, 不传则退化成
-  用 plan 第一句当题面, 打分会失真。
-
-== 用法 ==
-  # 你自己的生成式 PRM (双分数, 三分类格式)
-  python run_bench_separation.py \
-      --traj runs/eval/math500.jsonl --problems data/math500.jsonl \
-      --mode ours --dual_score --score_scheme v6 \
-      --how mean,min
-
-  # 外部 CoT PRM 基线 (打分头 / Skywork), 喂同一份 bench
-  python run_bench_separation.py \
-      --traj runs/eval/math500.jsonl --problems data/math500.jsonl \
-      --mode scalar --prm /path/Qwen2.5-Math-PRM-7B --how mean,min
-
-  # 顺手把分数存成分片, 之后多个 PRM 用 eval_separation.py 做成对显著性检验
-  python run_bench_separation.py ... --dump_scores runs/eval/ours_full.shard0.json
-"""
+Examples:
+  python run_bench_separation.py --traj runs/eval/math500.jsonl --problems data/math500.jsonl --mode ours --dual_score --score_scheme v6 --how mean,min
+  python run_bench_separation.py --traj runs/eval/math500.jsonl --problems data/math500.jsonl --mode scalar --prm MODEL --how mean,min
+Add --dump_scores runs/eval/ours_full.shard0.json to save a scoring shard for
+subsequent paired comparisons with eval_separation.py."""
 import os
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse, json, types
@@ -47,7 +29,7 @@ SCORERS = {"ours": eval_bon.score_ours,
            "skywork": eval_bon.score_skywork}
 
 def build_scorer_args(a):
-    """组装 eval_bon.score_* 需要的 args 命名空间 (非分片模式: num_shards=1)。"""
+    """Build the namespace expected by eval_bon.score_* using a single, unsharded process."""
     return types.SimpleNamespace(
         prm=a.prm, tp=a.tp, max_model_len=a.max_model_len, max_gen=a.max_gen,
         repetition_penalty=a.repetition_penalty, step_sep=a.step_sep,
@@ -60,13 +42,13 @@ def main():
     ap.add_argument("--problems", default=None, help="原始题目 jsonl (强烈建议传)")
     ap.add_argument("--mode", default="ours", choices=["ours", "scalar", "skywork"])
     ap.add_argument("--prm", default=None, help="PRM 模型路径 (三种 mode 都需要)")
-    # ---- ours 双分数 (分类格式) ----
+    # ---- Generative dual-score PRM and classification format ----
     ap.add_argument("--dual_score", action="store_true",
                     help="mode=ours 且模型直出 <plan_score>/<step_score> 时加")
     ap.add_argument("--score_scheme", choices=list(eval_bon.INSTRUCTION_DUAL_VARIANTS.keys()),
                     default=None,
                     help="checkpoint 对应的分类方案 v6/step01/full01; --dual_score 时必填")
-    # ---- 链分计算 ----
+    # ---- Chain-score construction ----
     ap.add_argument("--how", default="min,last,mean,confident_mean",
                     help="聚合方式逗号分隔 (min/mean/last/hybrid/confident_mean/adaptive_mean)")
     ap.add_argument("--plan_combine", default="multiply",
@@ -75,13 +57,13 @@ def main():
     ap.add_argument("--plan_weight", type=float, default=0.3)
     ap.add_argument("--plan_alone", action="store_true",
                     help="额外报 plan_score 单独(不掺step)的判别力")
-    # ---- 模型/采样 ----
+    # ---- Models and sampling ----
     ap.add_argument("--tp", type=int, default=1)
     ap.add_argument("--max_model_len", type=int, default=8192)
     ap.add_argument("--max_gen", type=int, default=400)
     ap.add_argument("--repetition_penalty", type=float, default=1.15)
     ap.add_argument("--step_sep", default="<extra_0>", help="scalar PRM 的步分隔符")
-    # ---- bootstrap / 输出 ----
+    # ---- Bootstrap and outputs ----
     ap.add_argument("--n_boot", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="runs/eval/separation_report.json")
@@ -107,7 +89,7 @@ def main():
 
     hows = [h.strip() for h in a.how.split(",") if h.strip()]
 
-    # ---- 载入轨迹 + 标签检查 ----
+    # ---- Load trajectories and validate labels. ----
     trajs = [json.loads(l) for l in open(a.traj)]
     by_prob = defaultdict(list)
     for t in trajs:
@@ -127,8 +109,8 @@ def main():
     if problems is None:
         print("⚠ 未传 --problems: PRM 输入将退化用 plan 首句当题面, 打分会失真, 强烈建议补上")
     else:
-        # 字段归一化: 不同 bench 题面/答案字段名不同, 统一成 problem/answer,
-        # 让 eval_bon 的 score_ours/score_scalar/score_skywork 都能取到 ["problem"]。
+        # Normalize benchmark problem/answer field names to problem/answer so that
+        # eval_bon.score_ours/score_scalar/score_skywork can all access ["problem"].
         for p in problems:
             if "problem" not in p:
                 for k in ("question", "query", "prompt", "input"):
@@ -149,7 +131,7 @@ def main():
           + f"\n链总数={n_chains} (正确={n_corr_total}, 错误={n_wrong_total}, "
           f"截断剔除={n_censored})  题数={len(by_prob)}")
 
-    # ---- 打分 (复用 eval_bon) ----
+    # ---- Score trajectories with eval_bon. ----
     scorer = SCORERS[a.mode]
     sargs = build_scorer_args(a)
     step_score, parse_fail, plan_score, plan_score_step0 = scorer(by_prob, problems, sargs)
@@ -163,7 +145,7 @@ def main():
         print("⚠ 该模型没产出 plan_score, plan_combine 自动回退 none")
         a.plan_combine = "none"
 
-    # ---- 逐 how 算指标 ----
+    # ---- Compute metrics for each aggregation method. ----
     report = {"bench": a.traj, "mode": a.mode, "prm": a.prm,
               "score_scheme": a.score_scheme if a.dual_score else None,
               "plan_combine": a.plan_combine, "n_boot": a.n_boot,
@@ -192,7 +174,7 @@ def main():
             "cohen_d": d_pt, "auc": auc_pt, "auc_ci": auc_ci}
     print("=" * 96)
 
-    # ---- plan_score 单独 ----
+    # ---- Plan-only discrimination ----
     if a.plan_alone and plan_score:
         cs_plan = {}
         for prob_idx, cand in by_prob.items():
@@ -215,7 +197,7 @@ def main():
     json.dump(report, open(a.out, "w"), ensure_ascii=False, indent=2, default=list)
     print(f"\n  saved -> {a.out}")
 
-    # ---- 可选: 存分片供跨 PRM 成对检验 ----
+    # ---- Optionally save scores as shards for paired comparisons across PRMs. ----
     if a.dump_scores:
         eval_bon.save_shard(a.dump_scores, step_score, parse_fail, list(by_prob.keys()),
                             plan_score, plan_score_step0,

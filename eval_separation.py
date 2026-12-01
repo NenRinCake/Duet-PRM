@@ -1,51 +1,32 @@
-"""
-eval_separation.py — 链级分离度 / Cohen's d / AUC 评测 (PRM 判别力对照)
+"""Compare chain-level separation, Cohen's d, and AUC across scoring sources.
 
-只回答一个问题: 给定一批已判定对错的链, 各打分源能把"正确链"和"错误链"分得多开。
-跟 eval_bon.py 的 BoN 准确率彻底解耦 —— 这里只看"分数本身有没有把正确链排在
-错误链前面", 不掺投票/选择策略。
+Given trajectories with verified outcomes, measure how well a source separates
+correct from incorrect chains, independently of voting or selection policy:
+  separation: mean(correct scores) - mean(incorrect scores), scale-dependent;
+  cohen_d: separation divided by the pooled standard deviation;
+  auc: probability a correct chain outranks an incorrect one, with half-credit ties.
+The AUC implementation matches eval_bon.compute_auc and binary sklearn AUC.
 
-== 三个指标 ==
-  separation : mean(score|correct) - mean(score|wrong)。有量纲, 跟分数尺度绑定,
-               同一模型内部可比, 跨模型不可比 (这就是 PPT 上 +0.35 那个数)。
-  cohen_d    : separation / 合并标准差。量纲归一, 跨模型可比 —— 不同 PRM 分数
-               尺度不同 (你的在{0,.5,1}附近, scalar PRM 是连续 sigmoid),
-               光比 separation 不公平, 必须看 d。
-  auc        : P(随机正确链分 > 随机错误链分)。尺度无关, 跨模型主对照指标。
-               实现逐字沿用 eval_bon.compute_auc (与 sklearn 二分类下等价)。
+Use problem-cluster bootstrap because chains sharing a problem and plan are
+correlated; chain-level resampling would underestimate uncertainty.
 
-== 为什么要 problem 级 cluster bootstrap ==
-  同一题下多条链强相关 (共享题目+计划), 按"链"重采样会严重低估方差、把 CI
-  做窄。这里按 problem 整块有放回重采样, 三个指标的 CI 才诚实。
+Repeat --scores NAME=GLOB for saved eval_bon shards. The first source is the
+reference for paired differences in AUC and Cohen's d, confidence intervals,
+and approximate two-sided p-values. Example sources include a full trajectory,
+an otherwise identical output-masked trajectory, and an external CoT PRM.
 
-== 多打分源对照 (核心用法) ==
-  --scores NAME=GLOB 可重复, 每个源是 eval_bon.save_shard 存的分片 (支持多片 glob)。
-  推荐三源, 第一个作为 paired 检验的参照:
-    ours_full   你的PRM看完整轨迹(含<output>)         <- 列第一个, 作参照
-    ours_masked 你的PRM看output被mask掉的轨迹         (控住格式, 隔离环境信号)
-    cot_prm     外部CoT PRM (Qwen2.5-Math-PRM/Skywork) (文字视图)
-  对每个其它源, 报"参照 - 该源"的 ΔAUC / Δd 及其 paired bootstrap CI 和近似 p,
-  判断差距是否显著。
+Use --plan_combine none by default when comparing with PRMs lacking a plan
+score. Other combinations serve internal ablations; --plan_alone additionally
+reports plan-score-only discrimination.
 
-== plan_score 的处理 ==
-  跟 CoT PRM 对照时 plan_score 无对应物 -> 默认 --plan_combine none (只用 step_score
-  聚合), 保证可比。--plan_combine 仅用于你自己模型的内部消融。
-  另: 加 --plan_alone 会额外报"你的 plan_score 单独(不掺step)"的判别力。
-
-用法:
-  python eval_separation.py \
-      --traj runs/eval/trajectories.jsonl \
-      --scores ours_full=runs/eval/ours_full.shard*.json \
-      --scores ours_masked=runs/eval/ours_masked.shard*.json \
-      --scores cot_prm=runs/eval/skywork.shard*.json \
-      --how mean,min --n_boot 2000
-"""
+Example:
+  python eval_separation.py --traj runs/eval/trajectories.jsonl --scores ours_full=runs/eval/ours_full.shard*.json --scores ours_masked=runs/eval/ours_masked.shard*.json --scores cot_prm=runs/eval/skywork.shard*.json --how mean,min --n_boot 2000"""
 import argparse, json, glob, random, math, bisect
 from collections import defaultdict
 
 # ============================================================================
-# 以下 4 个函数逐字沿用 eval_bon.py, 保证链分聚合与 AUC 口径与 BoN 评测完全一致。
-# (若 eval_bon.py 可 import, 也可以改成 from eval_bon import ... 单一真源。)
+# These four functions are copied from eval_bon.py to keep aggregation and AUC definitions identical.
+# If importing eval_bon.py is available, they can instead be imported from that single source.
 # ============================================================================
 def load_shard(path):
     data = json.load(open(path))
@@ -92,7 +73,7 @@ def combine_with_plan(step_agg, plan_score, mode, weight):
     raise ValueError(f"unknown plan_combine mode: {mode}")
 
 def compute_auc(scores_correct, scores_wrong):
-    """AUC = P(随机正确链分 > 随机错误链分); 并列按0.5计。与sklearn二分类等价。"""
+    """Compute binary ROC AUC as P(correct score > incorrect score), counting ties as 0.5."""
     n_c, n_w = len(scores_correct), len(scores_wrong)
     if n_c == 0 or n_w == 0:
         return None
@@ -105,7 +86,7 @@ def compute_auc(scores_correct, scores_wrong):
     return total / (n_c * n_w)
 
 # ============================================================================
-# 指标 (统一签名: f(correct_list, wrong_list) -> float | None)
+# Metrics share the signature f(correct_list, wrong_list) -> float | None.
 # ============================================================================
 def _mean(xs):
     return sum(xs) / len(xs) if xs else None
@@ -134,16 +115,16 @@ def auc(correct, wrong):
 METRICS = {"separation": separation, "cohen_d": cohens_d, "auc": auc}
 
 # ============================================================================
-# 链分构造 + 重采样
+# Chain-score construction and resampling.
 # ============================================================================
 def chain_scores(by_prob, step_score, plan_score, how, plan_combine, plan_weight):
-    """{prob_idx: [(chain_score, is_correct_bool), ...]}; 截断链(correct=None)剔除。"""
+    """Return {prob_idx: [(chain_score, is_correct), ...]}, excluding correct=None chains."""
     out = {}
     for prob_idx, cand in by_prob.items():
         lst = []
         for tpos, t in enumerate(cand):
             c = t.get("correct")
-            if c is None:                       # 截断: 既非正确也非错误, 不进任何一类
+            if c is None:                       # Truncated chains belong to neither outcome group and are excluded.
                 continue
             ss = step_score.get((prob_idx, tpos), {})
             seq = [ss.get(i) for i in range(len(t["steps"]))]
@@ -156,7 +137,7 @@ def chain_scores(by_prob, step_score, plan_score, how, plan_combine, plan_weight
     return out
 
 def split_scores(cs_by_prob, prob_list):
-    """按给定 problem 列表(可含重复, 供 bootstrap)摊平成 correct/wrong 两组分数。"""
+    """Flatten a possibly repeated problem list into correct/incorrect score groups for bootstrap."""
     correct, wrong = [], []
     for p in prob_list:
         for sc, isc in cs_by_prob[p]:
@@ -181,8 +162,9 @@ def cluster_bootstrap_ci(cs_by_prob, metric_fn, n_boot, seed):
     return (vals[int(0.025 * len(vals))], vals[min(len(vals) - 1, int(0.975 * len(vals)))])
 
 def paired_delta(cs_ref, cs_other, metric_fn, n_boot, seed):
-    """参照源 - 其它源 的指标差, 同一轮重采样同一批 problem (paired)。
-    返回 (Δ点估计, CI_lo, CI_hi, 近似双侧p)。"""
+    """Compare reference minus alternative metrics using the same resampled problems.
+    Return the point difference, lower/upper confidence limits, and an approximate
+    two-sided p-value."""
     rng = random.Random(seed)
     probs = [p for p in cs_ref if p in cs_other]; n = len(probs)
     pa = metric_fn(*split_scores(cs_ref, probs))
@@ -250,13 +232,13 @@ def main():
 
     hows = [h.strip() for h in args.how.split(",") if h.strip()]
 
-    # ---- 标签: 轨迹 ----
+    # ---- Load trajectory outcome labels. ----
     trajs = [json.loads(l) for l in open(args.traj)]
     by_prob = defaultdict(list)
     for t in trajs:
         by_prob[t["prob_idx"]].append(t)
 
-    # ---- 各打分源 ----
+    # ---- Load the scoring sources. ----
     sources = []   # [(name, step_score, plan_score)]
     for spec in args.scores:
         if "=" not in spec:
@@ -278,11 +260,11 @@ def main():
         print("\n" + "=" * 92)
         print(f"  聚合方式: {how}    (plan_combine={args.plan_combine})")
         print("=" * 92)
-        # 预算每个源的链分
+        # Precompute each source's chain scores.
         cs = {name: chain_scores(by_prob, ss, psc, how, args.plan_combine, args.plan_weight)
               for (name, ss, psc) in sources}
 
-        # 点估计 + CI 表
+        # Point estimates and confidence-interval table.
         header = (f"  {'源':<12}{'n_corr':>7}{'n_wrong':>8}"
                   f"{'separation':>13}{'  95% CI':>22}"
                   f"{'cohen_d':>11}{'  95% CI':>22}"
@@ -308,7 +290,7 @@ def main():
                        "auc": auc_pt, "auc_ci": auc_ci}
             how_rec[name] = row_rec
 
-        # 成对显著性: 参照源(第一个) vs 其它
+        # Paired significance: compare the first (reference) source with each other source.
         ref_name = sources[0][0]
         if len(sources) > 1:
             print(f"\n  ---- 成对差异 (参照 = {ref_name}; Δ = 参照 − 该源; "
@@ -332,7 +314,7 @@ def main():
 
         report["by_how"][how] = how_rec
 
-    # plan_score 单独的判别力 (跟聚合方式无关, 只跑一次)
+    # Plan-only discrimination is independent of step aggregation and is computed once.
     if args.plan_alone:
         print("\n" + "=" * 60)
         print("  plan_score 单独 (不掺 step_score) 的判别力")

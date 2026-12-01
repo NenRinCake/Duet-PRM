@@ -1,47 +1,33 @@
-"""
-verify_rules.py (v3) — C2 规则引擎 (执行正确性维度, 零 LLM)
+"""C2 rule engine for execution-correctness evidence, without auxiliary LLMs.
 
-设计前提: TIR 代码真实执行过, 步内计算自洽已被解释器锚定 (C1); C2 验的是
-意图层正确性, 只有两类锚: 相对锚 (兄弟执行) 与终局锚 (verifier 终判)。
+TIR code is executed by the interpreter (C1). C2 uses sibling executions and
+final-answer verification as its evidence sources:
+  L1: compare the answer with final printed values. A correct but different
+      answer can be a final_reformulation; an incorrect mismatch receives an
+      ungrounded_final_answer flag. This stage does not assign step verdicts.
+  L2: require B2 faithfulness, comparable values, and agreement between at least
+      two verified-correct executions at a stage. Comparable agreement supplies
+      corroborated evidence; the first incorrect-execution divergence from
+      consensus is localized_fail. Inconclusive comparisons remain unverified.
+  L3: use the def-use path supporting the final result. A correct outcome adds
+      weak outcome_consistent evidence; an incorrect outcome adds suspect flags.
+Provenance order: localized_fail > corroborated > outcome_consistent > suspect
+> unverified. Write c2_labels.jsonl and trajectory-level flags.
 
-  L1 完整性 (轨迹级, 不产生 step verdict):
-     答案 vs 末端打印值 —— 终判对而不符 = 合法脑内改写 (final_reformulation,
-     P4 残余职责样本池); 终判错而不符 = ungrounded_final_answer 旗标。
-  L2 跨执行佐证 (B2=faithful 门卫 + 可比性门 + 对照共识门):
-     - 可比性门: 只有同"类"的值才互比 (叙述/不等式不比; 容器须同括号同元数;
-       Eq 对 Eq 走两边之差专比) —— 表示异质强行比 = 制造冤案;
-     - 对照共识门: 定罪需 >=2 条答对执行在该环节互相一致, 孤证不定罪;
-     - 一致 ∧ 有终判对 -> corroborated; 答错执行与共识首次分歧 -> localized_fail。
-  L3 终局回灌: def-use 承重路径; 终判对 -> outcome_consistent (弱正标);
-     终判错 -> suspect (仅排除/降权)。
+Complexity protection uses input-length, nesting, function-count, and complex-
+function guards before symbolic comparison, a timeout over all stage_equal
+work, and a separate shorter timeout for each values_equal call. SIGALRM is
+effective only on the main thread and may not interrupt every C-extension
+operation immediately; early complexity guards avoid many such inputs.
 
-provenance: localized_fail > corroborated > outcome_consistent > suspect > unverified
-输出: c2_labels.jsonl (每步) + c2_labels_traj_flags.jsonl (轨迹级旗标)
-用法: python verify_rules.py --traj runs/v0/trajectories.jsonl \
-                             --labels runs/v0/step_labels.jsonl
-
-v3.3 改动 (复杂度熔断, 三重防线):
-  1. _too_complex_for_verifier(): 长度 / 括号嵌套深度 / 数学函数调用次数(含
-     sin/cos/exp等) / im|re|conjugate复数专用函数出现 —— 任一命中即判"过于
-     复杂, 不送验证器"。这是判断最快的一道, 覆盖已知的病态模式。
-  2. stage_equal() 整体套 signal 超时(STAGE_EQUAL_TIMEOUT) —— 不管什么新
-     模式导致慢, 只要这个函数总耗时超过阈值就直接放弃判定为不可比。这是
-     兜底未知模式的一道, 不需要每次遇到新变体就手动加特例。
-  3. values_equal() 内部对 verifier.is_correct 调用单独再加一层短超时
-     (VALUES_EQUAL_TIMEOUT) —— 因为它也被 L1 阶段直接调用(不经过
-     stage_equal), 需要独立的保护。
-  已知局限: signal.SIGALRM 仅在主线程有效, 且对某些卡在C扩展层深处、不
-  返回Python字节码的计算可能无法中断(实测对本项目遇到的sympy符号化简
-  多数场景有效); 长度/关键词熔断作为更早的第一道防线可以避免大部分这类
-  输入进入到需要靠超时兜底的阶段。
-"""
+Usage: python verify_rules.py --traj runs/v0/trajectories.jsonl --labels runs/v0/step_labels.jsonl"""
 import argparse, ast, json, re, signal, time
 from collections import Counter, defaultdict
 from functools import lru_cache
 from contextlib import contextmanager
 from tqdm import tqdm
 
-# ----------------------------- 超时保护 (仅主线程有效) -----------------------
+# ----------------------------- Timeout protection (main thread only) -----------------------
 class _TO(Exception):
     pass
 
@@ -57,11 +43,11 @@ def time_limit(seconds):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
 
-VALUES_EQUAL_TIMEOUT = 2    # values_equal 内部单次调用超时
-STAGE_EQUAL_TIMEOUT = 3     # stage_equal 整体判断超时(含value_kind/_eq_sides/values_equal全流程)
-STAGE_EQUAL_MAX_LEN = 150   # stage_equal 入口长度熔断阈值
+VALUES_EQUAL_TIMEOUT = 2    # Timeout for each values_equal verifier call.
+STAGE_EQUAL_TIMEOUT = 3     # Timeout for the full stage_equal path, including kind checks, equation handling, and equivalence.
+STAGE_EQUAL_MAX_LEN = 150   # Input-length cutoff at the stage_equal entry point.
 
-# ----------------------------- 复杂度熔断 (供 values_equal 与 stage_equal 共用) ----
+# ----------------------------- Complexity guards shared by values_equal and stage_equal ----
 def _too_complex_for_verifier(a, b, max_len=150, max_paren_depth=6, max_func_calls=15, max_coefficient=100):
     for s in (str(a), str(b)):
         if len(s) > max_len:
@@ -115,9 +101,9 @@ except ImportError:
 PID_RE = re.compile(r"^P\d+$")
 FLOAT_RE = re.compile(r"^-?\d+\.\d+$")
 
-# ----------------------------- 打印值抽取 ------------------------------------
+# ----------------------------- Extract printed values ------------------------------------
 def _tail(line):
-    """从一行打印里抽值: 冒号优先; 恰好一个等号才取尾; 其余取整行。"""
+    """Extract a printed value: prefer text after a colon, then after exactly one equals sign, otherwise the full line."""
     if ": " in line:
         return line.rsplit(": ", 1)[1].strip()
     if line.count("=") == 1:
@@ -132,7 +118,7 @@ def last_printed_value(exec_out):
     return _tail(lines[-1]) if lines else None
 
 def terminal_candidates(steps, max_cands=8):
-    """轨迹尾部往回收集打印值候选 (逐步、逐行倒序), 供 L1 比对。"""
+    """Collect candidate printed values backward from the trajectory end for L1 comparisons."""
     cands = []
     for s in reversed(steps):
         out = s.get("exec") or ""
@@ -145,7 +131,7 @@ def terminal_candidates(steps, max_cands=8):
     return cands
 
 def norm_value(v):
-    """句子尾数抽取: 'Angle at B is 56 degrees.' -> '56'。短值原样返回。"""
+    """Extract a trailing numeric value from a sentence; return short values unchanged."""
     if v is None:
         return None
     v = v.strip()
@@ -158,20 +144,20 @@ def _mathy(v):
     return (len(v) <= 60 and len(v.split()) <= 6
             and bool(re.search(r"\d|sqrt|pi|frac", v)))
 
-# ----------------------------- 可比性门 --------------------------------------
+# ----------------------------- Comparability gate --------------------------------------
 def value_kind(v):
-    """值的"类": 只有同类才可互比/定罪。None = 不可比。"""
+    """Classify values for like-with-like comparison; None means not comparable."""
     s = str(v).strip()
     if not s:
         return None
     if re.search(r"<=|>=|<|>|\.\.\.", s):
-        return None                          # 不等式/截断展示: 不比
+        return None                          # Do not compare inequalities or visibly truncated displays.
     if s.startswith("Eq("):
         return ("eq",)
     if (s[0], s[-1]) in (("(", ")"), ("[", "]")):
-        return ("seq", s[0], s.count(","))   # 容器: 同括号同元数才可比
+        return ("seq", s[0], s.count(","))   # Containers require matching delimiters and arity before comparison.
     if len(s.split()) > 4 or re.search(r"[A-Za-z]{12,}", s):
-        return None                          # 叙述文字
+        return None                          # Narrative text.
     if len(s) > 80:
         return None
     return ("expr",)
@@ -191,10 +177,9 @@ def _eq_sides(v):
     return None
 
 def stage_equal(a, b):
-    """同环节两值等价性: True / False / None(不可比, 不得据此定罪)。
-    三道防线: 1) 长度熔断(最快)  2) 复杂度熔断(已知病态模式, 含复数专用函数)
-    3) 整体超时(兜底未知模式) —— 不管什么原因导致慢, 超过 STAGE_EQUAL_TIMEOUT
-    秒就直接放弃, 判不可比, 不据此定罪。"""
+    """Compare two values from the same stage: True, False, or None if inconclusive.
+    Guard input length, reject known excessive complexity, and enforce a timeout
+    over the complete comparison. An inconclusive result cannot establish failure."""
     print(f"[DEBUG] comparing len(a)={len(str(a))} a[:100]={str(a)[:100]!r}  len(b)={len(str(b))} b[:100]={str(b)[:100]!r}", flush=True)
     if len(str(a)) > STAGE_EQUAL_MAX_LEN or len(str(b)) > STAGE_EQUAL_MAX_LEN:
         return None
@@ -215,7 +200,7 @@ def stage_equal(a, b):
     except _TO:
         return None
 
-# ----------------------------- AST: def/use + 有界搜索 -----------------------
+# ----------------------------- AST def/use analysis and bounded-search flags -----------------------
 @lru_cache(maxsize=100000)
 def _parse_tree(code):
     try:
@@ -291,7 +276,7 @@ def main():
         if PREC[prov] > PREC[res[key]["provenance"]]:
             res[key] = {"verdict": verdict, "provenance": prov, "evidence": ev}
 
-    # ================= L1: 完整性 (轨迹级) =================
+    # ================= L1: trajectory-level completeness =================
     l1 = Counter(); traj_flags = []
     t0 = time.time()
     for t in tqdm(trajs, desc="L1 Integrity"):
@@ -317,7 +302,7 @@ def main():
                            "exec_idx": t["exec_idx"], "flag": flag,
                            "answer": t["answer"], "terminal": mathy_c[0]})
 
-    # ================= L2: 跨执行佐证 =================
+    # ================= L2: cross-execution corroboration =================
     stage_val = defaultdict(dict)   # (prob,plan,pid) -> {exec: (step_i, value)}
     print(f"L1 finished in {time.time()-t0:.1f}s")
     t0 = time.time()
@@ -361,7 +346,7 @@ def main():
                 l2["corroborated_stage"] += 1
             continue
         l2["divergent_stage"] += 1
-        # 对照共识门: >=2 条答对执行该环节互相一致, 才有定罪资格
+        # Consensus gate: at least two verified-correct executions must agree at the stage.
         ref = None
         for g in groups:
             cg = [e for e in g if e in corrects]
@@ -374,7 +359,7 @@ def main():
         for e in execs:
             if tmap[(p, pl, e)].get("correct") is not False:
                 continue
-            if stage_equal(per_exec[e][1], ref) is False:   # None 不定罪
+            if stage_equal(per_exec[e][1], ref) is False:   # An unavailable comparison does not establish an error.
                 k = (p, pl, e)
                 if stage_order < onset.get(k, (10**9,))[0]:
                     onset[k] = (stage_order, per_exec[e][0],
@@ -385,7 +370,7 @@ def main():
                f"correct execs {ref_v!r}")
         l2["localized_fail"] += 1
 
-    # ================= L3: 终局回灌 =================
+    # ================= L3: outcome feedback =================
     l3 = Counter()
     print(f"L2 finished in {time.time()-t0:.1f}s")
     t0 = time.time()
@@ -413,7 +398,7 @@ def main():
                 l3["suspect"] += 1
     print(f"L3 finished in {time.time()-t0:.1f}s")
 
-    # ================= 有界搜索 flag =================
+    # ================= Bounded-search flag =================
     bounded = set()
     for t in trajs:
         for i, s in enumerate(t["steps"]):
@@ -421,7 +406,7 @@ def main():
                 bounded.add((t["prob_idx"], t["plan_idx"], t["exec_idx"], i))
     l1["bounded_search_flag"] = len(bounded)
 
-    # ================= 落盘 + 报告 =================
+    # ================= Write outputs and report =================
     with open(args.out, "w") as f:
         for key in sorted(res):
             p, pl, e, i = key

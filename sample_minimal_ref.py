@@ -196,24 +196,24 @@ def main():
 
     problems = [json.loads(l) for l in open(args.problems)][:args.n_problems]
 
-    # ---- 字段归一化: 不同 bench 的题目/答案字段名不同, 统一成 problem / answer ----
-    # MATH: {"problem","answer"} | GSM8K: {"question","answer"(带 #### )} |
-    # 其他常见: query/prompt/input(题面), solution/gt/gt_answer/target(答案)
+    # ---- Normalize benchmark question/answer field names to problem/answer. ----
+    # MATH: problem/answer; GSM8K: question/answer, with the answer following ####.
+    # Other common names: query/prompt/input for the question; solution/gt/gt_answer/target for the answer.
     def _norm_problem(p):
         if "problem" not in p:
             for k in ("question", "query", "prompt", "input"):
                 if k in p and p[k] is not None:
                     p["problem"] = p[k]; break
         if "answer" not in p:
-            # final_answer 放最前(真答案); solution 放最后(它是解题过程, 不得已才用)
+            # Prefer final_answer; use solution last because it normally contains a worked solution.
             for k in ("final_answer", "gt_answer", "gt", "target",
                       "answer_text", "solution", "label"):
                 if k in p and p[k] is not None:
                     p["answer"] = p[k]; break
-        # OlympiadBench 等: answer 可能是 list (如 ["14"]) -> 取第一个元素
+        # Some benchmarks, such as OlympiadBench, store answer as a list; use its first element.
         if isinstance(p.get("answer"), list) and p["answer"]:
             p["answer"] = p["answer"][0]
-        # GSM8K: answer 是整段解析, 末尾 "#### 数字" 才是最终答案 -> 抽出来
+        # For GSM8K, extract the final answer after #### from the worked solution.
         a = p.get("answer")
         if isinstance(a, str) and "####" in a:
             p["answer"] = a.split("####")[-1].strip().replace(",", "")
@@ -256,8 +256,8 @@ def main():
                 if attempt == 1:                   # final attempt: count + drop
                     spoiler_or_fail += 1
                     plans[(prob_idx, plan_idx)] = None
-    # [评测改动] 不再丢弃两次尝试都失败的 plan: 保留为 None, 下面 Phase B 仍为它
-    # 产出 N 条空链, 保证每题严格 M×N 条、不丢题 (空链 answer=None -> 写文件时算错误链)。
+    # Keep plans that fail both initial attempts as None; Phase B still creates N empty executions
+    # so every problem retains exactly M*N chains. Empty chains are written as incorrect.
     n_empty_plan_units = sum(1 for v in plans.values() if v is None)
     total_plans = len(problems) * args.M
     print(f"[#2] plan spoiler/parse-fail rate: {spoiler_or_fail}/{total_plans} "
@@ -270,8 +270,8 @@ def main():
     trajs = []
     for (prob_idx, plan_idx), plan in plans.items():
         if plan is None:
-            # [评测改动] plan 两次尝试都失败: 仍产出 N 条空链占位 (严格保持每题 M×N),
-            # done=True 直接跳过执行轮次, answer 保持 None -> 写文件时记为错误链。
+            # If both initial plan attempts fail, retain N empty placeholders to preserve M*N chains per problem.
+            # Their done=True status skips generation; answer remains None and is written as incorrect.
             for exec_idx in range(args.N):
                 trajs.append({"prob_idx": prob_idx, "plan_idx": plan_idx,
                               "exec_idx": exec_idx, "plan": [],
@@ -287,18 +287,18 @@ def main():
                           "prefix": base, "assistant": "", "steps": [],
                           "answer": None, "fmt_bad": 0, "done": False})
 
-    # 长度安全阈值: 留出本轮即将生成的max_tokens, 再留一点余量给tokenize误差/特殊token。
-    # 防止某条轨迹累积文本顶到模型硬上限时, vLLM把整批正常轨迹一起带崩。
+    # Reserve the next response's max_tokens plus a margin for tokenizer differences and special tokens.
+    # Prevent an overlong trajectory from causing vLLM to fail the entire otherwise valid batch.
     MAX_PROMPT_TOKENS = args.max_model_len - step_sp.max_tokens - 64
 
     for rnd in range(args.max_steps):
         active = [t for t in trajs if not t["done"]]
         if not active: break
 
-        # 提前用tokenizer量长度, 超限的直接标记成done(不设answer, 自然落进现有的
-        # "answer is None -> correct=None -> censored"统计口径, 跟max_steps用完
-        # 没收敛是同一类情况, 不需要新字段) —— 关键是从这一批要发给vLLM的prompt里
-        # 摘除掉, 不让vLLM看到它, 这样它不会拖累同批次其他正常轨迹。
+        # Measure prompt length first and finish over-budget trajectories without an answer.
+        # They retain the existing answer=None -> correct=None -> censored diagnostic accounting,
+        # just like trajectories that exhaust max_steps before converging.
+        # Remove these requests from the pending vLLM batch so other trajectories can continue.
         safe, too_long = [], 0
         for t in active:
             text = t["prefix"] + t["assistant"]
@@ -316,7 +316,7 @@ def main():
         outs = llm.generate([t["prefix"] + t["assistant"] for t in active], step_sp)
 
         # print(outs[0].outputs[0].text)
-        # 先做纯CPU解析(快): 分流出"已答完/格式坏/需跑代码"三类
+        # Parse on CPU first, separating completed answers, malformed outputs, and code-execution requests.
         to_run = []   # (traj, step_dict, prev_codes)
         for t, o in zip(active, outs):
             chunk = o.outputs[0].text
@@ -331,8 +331,8 @@ def main():
             prev = [s["code"] for s in t["steps"]]
             to_run.append((t, st, prev))
 
-        # 并行执行代码(慢的部分: 每次起子进程跑sympy), 带进度条。
-        # 不同轨迹互相独立, 故按轨迹级并行安全; 单条轨迹内仍按序(prev已固定)。
+        # Execute independent trajectories in parallel, with a progress bar, using a SymPy subprocess per call.
+        # Steps within each trajectory remain sequential because the preceding code history is fixed.
         def _exec(item):
             t, st, prev = item
             st["exec"] = run_code(prev, st["code"])
@@ -348,11 +348,11 @@ def main():
                     t["assistant"] += st["raw"] + f"\n<output>\n{st['exec']}\n</output>\n"
         print(f"round {rnd+1}: {sum(t['done'] for t in trajs)}/{len(trajs)} done")
 
-        # 每轮增量保存checkpoint, 覆盖写(不是追加), 只留最新一轮的快照。
-        # 动机: 这次崩溃证明了一旦中途失败(不管是这次的长度问题, 还是以后任何
-        # 别的原因), 之前跑完的轮次会随着进程一起全部丢失 —— 加上这一步, 下次
-        # 哪怕中途崩了, 至少能从最近一轮的快照里把已经做完的部分捞回来,
-        # 不需要从0开始重新跑。
+        # Overwrite the checkpoint after every round, retaining the latest incremental snapshot.
+        # If generation fails midway because of a length limit or another error, completed rounds
+        # would otherwise disappear with the process. The checkpoint retains the completed work
+        # from the most recent round for recovery after a crash,
+        # avoiding the need to regenerate everything from the beginning.
         ckpt_path = os.path.join(args.out, "trajectories.jsonl")
         with open(ckpt_path, "w") as f:
             for t in trajs:
@@ -429,8 +429,8 @@ def main():
                     "plan", "steps", "answer", "fmt_bad")
             rec = {k: t[k] for k in keys}
             rec["correct"] = t.get("correct")     # verifier verdict (or None)
-            # [评测改动] 评测口径: 没答出(截断/格式坏/空plan -> correct=None)一律算错误链。
-            # 只在写文件时转换, 不动上面的诊断统计(plan_quality 仍按 None 计 censored)。
+            # Evaluation convention: unanswered, malformed, truncated, or empty-plan chains are all incorrect.
+            # Convert only when writing; preserve earlier diagnostics, where plan_quality treats None as censored.
             if rec["correct"] is None:
                 rec["correct"] = False
             lab = pq.get((t["prob_idx"], t["plan_idx"]))

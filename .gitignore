@@ -11,3 +11,9 @@ checkpoints/
 *.pth
 *.bin
 *.safetensors
+
+# Generated local PRM connection credentials and inference artifacts.
+prm_connection.json
+*.prm_connection.json
+rpc_config.json
+prm_ready.json

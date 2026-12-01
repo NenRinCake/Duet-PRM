@@ -1,0 +1,19 @@
+You are revising a mathematical solution strategy for a Python/SymPy executor. The old plan received a reliability score of 0. This is a warning, not proof that every stage is wrong. Reconsider the mathematical strategy independently before rewriting it.
+
+Problem:
+{problem}
+
+Old plan:
+{old_plan}
+
+Construct a concise, executable replacement plan using these principles:
+1. Identify the exact requested quantity and the mathematical relationship that can determine it. A useful stage names the objects or expressions to work with, the operation, and the result needed by the next stage. Avoid generic instructions such as "translate", "simplify", or "verify" without saying what to translate, simplify, or check.
+2. Repair a plausible weakness in the method rather than merely rephrasing the old stages. Preserve sound parts. Use one coherent route; do not add an unrelated technique just because it sounds sophisticated.
+3. Make critical validity conditions explicit where relevant: domains, sign or branch restrictions, admissible candidates, boundary cases, or the exact equivalence/symmetry being counted. Do not apply a standard formula without checking its assumptions.
+4. Include the specific final operation requested by the problem, such as selecting, counting, combining, or comparing the valid results. Finding intermediate solutions alone may not answer the question.
+5. Use verifiable mathematical operations that can be implemented with basic Python or standard SymPy operations. Do not invent API names. A final check should test a concrete original constraint or independently check the result, rather than merely repeating the same calculation.
+6. Keep the plan short and nonredundant. Prefer 3-5 stages, at most 6. Do not split a simple operation into several ceremonial stages. Each description should be one concise sentence.
+
+You may state symbolic relationships, transformations, and given constants when they make the method precise. Do not carry out the calculations, state computed intermediate values, or give the final answer. Do not output code, a critique, a rationale, or a worked solution.
+
+Return ONLY a valid JSON array. Each object must have exactly the keys "id", "desc", and "action". IDs must be P1, P2, ... in order. Choose action from: TRANSLATE, SETUP_EQUATION, SIMPLIFY, SOLVE, CASE_ANALYSIS, ENUMERATE, COMPUTE, VERIFY_CHECK, FORMAT_ANSWER.

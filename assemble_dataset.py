@@ -1,40 +1,26 @@
-"""
-assemble_dataset.py — 三维标签总装 (v6: plan_score 也压成3档, 不再做连续回归)
+"""Assemble factorized supervision (v6: three-class plan and step scores).
 
-v6 改动背景:
-  v5训完用 analyze_plan_score.py 实测发现: 模型预测的plan_score(连续值)在真实
-  plan_quality从0.0到0.7这一大段(占样本82%)全部挤在0.70-0.74之间, 完全分不开;
-  只有到0.8/1.0才开始分得开 —— 模型实际只学会了"是否几乎注定成功"这个粗粒度
-  判断, 强行让它回归一个连续值是在拟合它学不动的精度。BoN矩阵也印证了这一点:
-  把这个学不准的连续plan_score混进final_score(无论weighted还是multiply), 每一
-  行都比完全不用它(none)更差 —— 不是噪声, 是"在该打低分的地方系统性地打高了",
-  注入的是误导信号而非中性噪声。
+Earlier continuous plan-score regression compressed true plan qualities from
+0.0 through 0.7 (82% of examples) into predictions near 0.70-0.74, separating
+only qualities near 0.8/1.0. Mixing those estimates into the final chain score
+reduced BoN performance. As with the earlier seven-to-three step-label
+compression, v6 uses the coarse distinctions supported by the model.
 
-  这正是 step_score 那次 7档->3档压缩的同一个教训, 换了个目标重演了一次:
-  与其强求模型做不动的精细回归, 不如把目标也压成它证明学得动的粗粒度判断。
-
-v6 核心改动: compute_plan_score(success_rate, trunc_rate) 把 plan_score 也变成
-  BAD(0.0)/UNCERTAIN(0.5)/GOOD(1.0) 三档, 和 step_score 共享同一套量纲, 规则:
-    - success_rate(该plan下兄弟执行成功率) <= 0.25 (4次里最多对1次) -> BAD
-    - success_rate >= 0.75 (4次里至少对3次) -> GOOD (模型已证明能分出这一段)
-    - 否则 (中间这段模型分不出来) -> UNCERTAIN, 老实给中性, 不臆造精度
-    - 新增: trunc_rate(该plan下兄弟执行的截断/烂尾率) 一票否决: 若 >= 0.5, 直接
-      判BAD, 不管"跑完的那几次"成功率多高 —— 因为那个成功率只统计了跑完的样本,
-      有幸存者偏差, 一个经常烧光预算说不出答案的plan, 实际上是个差策略。
-      (该项目实测分布: trunc_rate在0.2和0.5之间有个天然断层, 87%的plan聚集在
-      0.0, 病态尾部聚集在0.5+, 0.5是个有数据支撑的硬切分点, 不是拍脑袋)
-
-  这两档的分界阈值(0.25/0.75)选在 N=4 兄弟执行的天然刻度上(1/4, 3/4), 不是
-  任意切的等分点 —— plan_quality本身就只能取{0,0.25,0.5,0.75,1.0}这几个值
-  (N不固定时会有零碎分数), 不是真正连续的, 压成3档是"重新分组离散标签",
-  跟v4压缩step_score是同一类操作, 不是新发明。
-
-  step_score 的3类压缩逻辑(v4验证过)完全不变, 这版只动 plan_score。
-"""
+compute_plan_score maps execution success to BAD=0, UNCERTAIN=0.5, GOOD=1:
+  - success_rate <= 0.25: BAD;
+  - success_rate >= 0.75: GOOD;
+  - intermediate rates: UNCERTAIN;
+  - trunc_rate >= 0.5: BAD regardless of completed-execution success.
+The truncation veto avoids survivor bias when frequently unfinished plans
+appear successful only among their completed executions. Earlier diagnostics
+found 87% of plans had zero truncation and a gap before the tail at 0.5+.
+The success thresholds correspond to one and three successes out of four
+executions. This regroups discrete empirical targets rather than imposing
+fine-grained regression. Step-score compression remains unchanged from v4."""
 import argparse, json, random
 from collections import defaultdict
 
-# ============================================================ step_score 压缩表 (v4验证过, 不变)
+# ============================================================ step_score compression table (validated in v4; unchanged)
 BAD_PROV  = {"localized_fail", "suspect"}
 BAD_ADH   = {"deviated", "claimed_only"}
 UNCERTAIN_PROV = {"unverified"}
@@ -54,11 +40,12 @@ def compute_step_score(adherence, provenance):
         return 1.0
     return 0.5
 
-# ============================================================ plan_score 压缩表 (v6新增)
+# ============================================================ plan_score compression table (introduced in v6)
 def compute_plan_score(success_rate, trunc_rate, trunc_veto_threshold=0.5):
-    """3档压缩, 阈值选在N=4的天然刻度(1/4, 3/4)上; trunc_rate高时一票否决判BAD
-    (幸存者偏差: 成功率只统计跑完的样本, 频繁烂尾的plan不该因为"跑完的全对"被洗白)。
-    返回 None 表示无法判定(success_rate本身缺失, 即该plan没有已知的兄弟执行结果)。"""
+    """Compress into three classes using the natural N=4 thresholds (1/4, 3/4).
+    A high truncation rate vetoes a positive label to avoid survivor bias from
+    counting only completed executions. Return None if success_rate is missing,
+    meaning no known sibling-execution outcomes are available."""
     if success_rate is None:
         return None
     if trunc_rate is not None and trunc_rate >= trunc_veto_threshold:
@@ -69,7 +56,7 @@ def compute_plan_score(success_rate, trunc_rate, trunc_veto_threshold=0.5):
         return 1.0
     return 0.5
 
-# ============================================================ input 上下文 (与v5完全一致, 不变)
+# ============================================================ Input context (identical to v5; unchanged)
 def build_input(problem, plan, steps_so_far, cur_step):
     plan_str = "\n".join(
         f"  {p['id']} ({p.get('action','?')}): {p['desc']}" for p in plan)
@@ -177,8 +164,8 @@ def main():
                 "meta_exec_idx": t["exec_idx"], "meta_step": i,
                 "meta_claimed": s["claimed"],
                 "meta_plan_score": plan_score,
-                "meta_plan_quality_raw": t.get("plan_quality"),       # 追溯用
-                "meta_plan_trunc_rate_raw": t.get("plan_trunc_rate"), # 追溯用
+                "meta_plan_quality_raw": t.get("plan_quality"),       # Retain provenance for tracing.
+                "meta_plan_trunc_rate_raw": t.get("plan_trunc_rate"), # Retain provenance for tracing.
                 "meta_adherence": adh, "meta_execution_provenance": prov,
                 "meta_step_score": step_score,
                 "meta_traj_correct": t.get("correct"),

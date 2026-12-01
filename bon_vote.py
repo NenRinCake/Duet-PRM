@@ -1,39 +1,29 @@
-"""
-bon_vote.py — 下游 BoN 评测 (按答案分组的 PRM 加权投票, plan×step 链分)
+"""Evaluate downstream Best-of-N with answer-group PRM-weighted voting.
 
-独立脚本, 不复用 eval_bon.py。只为你的生成式双分数 PRM (ours) 设计。
+This standalone script does not reuse eval_bon.py. Each problem has a pool
+of plan_idx * exec_idx candidate chains. Aggregate the per-step step scores
+(mean by default), average the plan-score predictions within each chain, and
+combine them into a final chain score (product by default). Group candidates
+by their final answer, sum chain scores within each group, and select the
+highest-scoring answer. Correctness uses the stored trajectory outcome.
 
-== 任务 ==
-  每题有一个候选池 (该题所有 plan_idx×exec_idx 的链)。对每条链:
-    1) PRM 逐步打 <step_score>, 聚合成 step_agg (默认 mean);
-       逐步打 <plan_score>, 取该链所有步的均值作为 plan_score;
-    2) 链分 final = plan_score × step_agg  (默认 multiply, plan 当把关);
-  按"最终答案"把候选分组, 组内 final 求和, 选总分最高的答案组 -> 该题预测答案,
-  和 gold 比对 (用轨迹里已存的 correct) 得 BoN 命中。
+Also report pass@1, oracle, majority voting, and single-candidate PRM selection.
+Unanswered chains remain in the candidate pool but do not participate in answer
+voting; their __no_answer__ group remains visible in diagnostics.
 
-  同时输出基线: pass@1(随机下限) / oracle(上限) / majority(纯数票) / PRM单独挑分最高。
+For data parallelism, shard problems by prob_idx % num_shards, load one model
+per GPU with --tp 1, and merge saved shards with --mode merge. See
+run_bon_vote.sh for the launcher.
 
-== 截断/无答案链 ==
-  保留在候选池里, 但 answer 为 None 的链不参与答案分组投票 (归 "__no_answer__",
-  统计可见, 不被选中)。和生成阶段口径一致, 不丢链。
-
-== 多卡数据并行 ==
-  按 prob_idx % num_shards 切题, 每卡一进程独立加载一份模型 (--tp 1) 各跑各的,
-  存分片; 最后 --mode merge 合并出报告。见配套 run_bon_vote.sh。
-
-用法:
-  # 单卡
-  python bon_vote.py --traj cand.jsonl --problems test.jsonl --prm <PRM> --score_scheme v6
-  # 多卡: 见 run_bon_vote.sh (每卡一个 shard, 跑完 merge)
-  # 合并
-  python bon_vote.py --mode merge --traj cand.jsonl --shard_glob 'runs/bon/sh*.json' --out runs/bon/report.json
-"""
+Examples:
+  python bon_vote.py --traj cand.jsonl --problems test.jsonl --prm MODEL --score_scheme v6
+  python bon_vote.py --mode merge --traj cand.jsonl --shard_glob 'runs/bon/sh*.json' --out runs/bon/report.json"""
 import os
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse, json, re, glob
 from collections import defaultdict, Counter
 
-# ---------------- 双分数解析 (与训练输出格式一致) ----------------
+# ---------------- Dual-score parsing (matches the training output format) ----------------
 PLAN_RE = re.compile(r"<plan_score>\s*([0-9]*\.?[0-9]+)\s*</plan_score>")
 STEP_RE = re.compile(r"<step_score>\s*([0-9]*\.?[0-9]+)\s*</step_score>")
 
@@ -54,7 +44,7 @@ def parse_dual(text):
         except ValueError: pass
     return p, s
 
-# ---------------- 指令模板 (三种分类方案, 必须与 checkpoint 对齐) ----------------
+# ---------------- Instruction templates (three label schemes; must match the checkpoint) ----------------
 PREAMBLE = ("You are given a PLAN (a multi-stage solution strategy) and an EXECUTION "
             "HISTORY ending in a CURRENT STEP. Output exactly two scores and nothing else:\n")
 PLAN_3 = ("plan_score: how reliable is the PLAN itself (independent of how well any "
@@ -95,18 +85,18 @@ def build_input(problem, plan, steps_so_far, cur_step):
             f"=== EXECUTION HISTORY ===\n{hist if hist else '(none)'}\n"
             f"=== CURRENT STEP ===\n{cur}\nOutput plan_score and step_score for the above.")
 
-# ---------------- 聚合 + 组合 ----------------
+# ---------------- Aggregation and combination ----------------
 def step_aggregate(step_scores, how="mean"):
     xs = [s if s is not None else 0.5 for s in step_scores]
     if not xs:
-        return None                 # 空链(截断): 没有步, step_agg 无意义
+        return None                 # Empty/truncated chain: no steps, so step aggregation is undefined.
     if how == "min":  return min(xs)
     if how == "last": return xs[-1]
-    return sum(xs) / len(xs)         # mean (默认)
+    return sum(xs) / len(xs)         # Mean aggregation (default).
 
 def combine(step_agg, plan_score, mode="multiply", weight=0.3):
     if step_agg is None:
-        return 0.0                   # 空链直接 0 分 (不会被选中)
+        return 0.0                   # Assign empty chains a score of zero.
     if mode == "none" or plan_score is None:
         return step_agg
     if mode == "multiply":
@@ -115,7 +105,7 @@ def combine(step_agg, plan_score, mode="multiply", weight=0.3):
         return (1 - weight) * step_agg + weight * plan_score
     raise ValueError(mode)
 
-# ---------------- 打分: ours (生成式双分数, vLLM 批量) ----------------
+# ---------------- Scoring: generative dual-score PRM (batched vLLM) ----------------
 def score_ours(by_prob, problems, args):
     from vllm import LLM, SamplingParams
     from transformers import AutoTokenizer
@@ -136,7 +126,7 @@ def score_ours(by_prob, problems, args):
     for prob_idx, cand in by_prob.items():
         ptext = problems[prob_idx]["problem"] if problems else cand[0]["plan"][0]["desc"] if cand[0]["plan"] else ""
         for tpos, t in enumerate(cand):
-            for i, s in enumerate(t["steps"]):       # 空链 steps=[] -> 不产生 prompt
+            for i, s in enumerate(t["steps"]):       # Empty chains have steps=[] and produce no scoring prompt.
                 p = chat(build_input(ptext, t["plan"], t["steps"][:i], s))
                 if len(tok(p)["input_ids"]) > budget:
                     n_skip_long += 1
@@ -158,12 +148,12 @@ def score_ours(by_prob, problems, args):
         if st is None: pf_step += 1
         if pl is not None: plan_acc[(p, tpos)].append(pl)
         else: pf_plan += 1
-    plan_score = {k: sum(v) / len(v) for k, v in plan_acc.items()}   # 每链 plan = 各步均值
+    plan_score = {k: sum(v) / len(v) for k, v in plan_acc.items()}   # The chain-level plan score is the mean of its per-step predictions.
     print(f"{tag}parse_fail step={pf_step} plan={pf_plan}", flush=True)
     return step_score, plan_score, pf_step
 
-# ---------------- 打分: scalar (打分头 PRM, 如 Qwen2.5-Math-PRM) ----------------
-# 外部 PRM 没有 plan_score, 返回空 plan_score -> chain_final 自动走纯 step(mean)。
+# ---------------- Scoring: scalar-head PRM (e.g. Qwen2.5-Math-PRM) ----------------
+# External PRMs have no plan score; an empty plan score makes chain_final use only the mean step score.
 def score_scalar(by_prob, problems, args):
     import torch
     from transformers import AutoModel, AutoTokenizer
@@ -200,9 +190,9 @@ def score_scalar(by_prob, problems, args):
                 step_score[(prob_idx, tpos)][i] = scs[i] if i < len(scs) else None
             done += 1
         if done % 100 == 0: print(f"{tag}[scalar] {done}/{total}", flush=True)
-    return step_score, {}, pf            # plan_score 空 -> 纯 step
+    return step_score, {}, pf            # An empty plan-score list selects step-only scoring.
 
-# ---------------- 打分: skywork ----------------
+# ---------------- Scoring: Skywork ----------------
 def score_skywork(by_prob, problems, args):
     import sys
     import torch
@@ -241,11 +231,11 @@ def score_skywork(by_prob, problems, args):
                 step_score[(prob_idx, tpos)][i] = scs[i] if i < len(scs) else None
             done += 1
         if done % 100 == 0: print(f"{tag}[skywork] {done}/{total}", flush=True)
-    return step_score, {}, pf            # plan_score 空 -> 纯 step
+    return step_score, {}, pf            # An empty plan-score list selects step-only scoring.
 
 SCORERS = {"ours": score_ours, "scalar": score_scalar, "skywork": score_skywork}
 
-# ---------------- BoN 指标 ----------------
+# ---------------- Best-of-N metrics ----------------
 def chain_final(by_prob, step_score, plan_score, mode, weight, how):
     """{prob_idx: [(final, answer, correct_bool), ...]}"""
     out = {}
@@ -273,10 +263,10 @@ def evaluate(by_prob, cf):
         pass1 += nc / N
         oracle += 1 if nc > 0 else 0
 
-        # --- PRM 加权投票: 按答案分组, 组内 final 求和, 选总分最高组 ---
+        # --- PRM-weighted voting: group by answer, sum final scores, select the highest-scoring group. ---
         groups = defaultdict(float); rep = {}
         for final, ans, corr in rows:
-            if ans is None:                     # 截断/无答案: 不投票, 但保留在池中
+            if ans is None:                     # Truncated/unanswered chains do not vote but remain in the candidate pool.
                 continue
             groups[ans] += final
             rep.setdefault(ans, corr)
@@ -284,15 +274,15 @@ def evaluate(by_prob, cf):
             win = max(groups, key=groups.get)
             hit_vote += int(rep[win])
 
-        # --- PRM 单独挑分最高的单条 ---
+        # --- Select the single candidate with the highest PRM score. ---
         best = max(rows, key=lambda r: r[0])
         hit_top1 += int(best[2])
 
-        # --- majority: 纯数票, 选答案出现次数最多的组 ---
+        # --- Majority voting: select the most frequent answer group. ---
         votes = Counter(r[1] for r in rows if r[1] is not None)
         if votes:
             mwin = votes.most_common(1)[0][0]
-            # 该答案任意一条的对错
+            # Use the correctness flag of any candidate with this answer.
             mcorr = next(r[2] for r in rows if r[1] == mwin)
             hit_major += int(mcorr)
 
@@ -341,7 +331,7 @@ def evaluate_detailed(by_prob, cf):
     return details
 
 
-# ---------------- 分片存/取 ----------------
+# ---------------- Save/load data-parallel shards ----------------
 def save_shard(path, step_score, plan_score, covered, pf):
     json.dump({
         "parse_fail": pf, "covered": sorted(covered),
@@ -390,7 +380,7 @@ def main():
     problems = None
     if args.problems:
         problems = [json.loads(l) for l in open(args.problems)]
-        for p in problems:                       # 字段归一化 (question/final_answer 等)
+        for p in problems:                       # Normalize benchmark fields such as question and final_answer.
             if "problem" not in p:
                 for k in ("question", "query", "prompt", "input"):
                     if k in p and p[k] is not None: p["problem"] = p[k]; break
@@ -417,14 +407,14 @@ def main():
         print(f"\n  saved -> {args.out}", flush=True)
         return
 
-    # 外部 PRM 没有 plan, 强制纯 step (combine=none); majority 不打分
+    # External PRMs use step-only scores (combine=none); majority voting requires no scoring.
     if args.mode in ("scalar", "skywork") and args.combine != "none":
         print(f"⚠ 外部 PRM 无 plan_score, combine 强制 none (纯 step, mean 聚合)", flush=True)
         args.combine = "none"
 
-    # ===== majority: 不需要 PRM, 直接投票 =====
+    # ===== Majority voting: vote directly without a PRM. =====
     if args.mode == "majority":
-        # 给每条链一个常数分, 这样"加权投票"退化成纯数票; 也直接看 majority 字段
+        # A constant chain score reduces weighted voting to ordinary vote counts; also report the majority field.
         cf = {p: [(1.0, t.get("answer"), bool(t.get("correct"))) for t in cand]
               for p, cand in by_prob_full.items()}
         rep = evaluate(by_prob_full, cf)

@@ -1,11 +1,11 @@
-# prm_sft.yaml — LLaMA-Factory SFT 配置: 全参数训练因式分解生成式 PRM
-# 用法: llamafactory-cli train prm_sft.yaml
-# 默认适配 8 卡单节点训练；模型、数据和输出路径由 run_prm_sft.sh 传入。
+# prm_sft.yaml: LLaMA-Factory full-parameter SFT for a factorized generative PRM.
+# Usage: llamafactory-cli train prm_sft.yaml
+# The default configuration uses eight GPUs on one node; run_prm_sft.sh supplies model, data, and output paths.
 #
-# 相比1050题LoRA版本(rank32, target:all): 数据量×5, 继续沿用同样的rank/target,
-# 因为LoRA容量瓶颈通常不会因为数据量增大而需要成倍放大——LoRA学的是"任务适配的
-# 低秩变化", 不是像全参那样直接记忆全部数据, 数据量增大更多是提升泛化多样性,
-# 不代表容量需求线性增长。如果这次loss收敛后依然远高于1050题版本, 才考虑加大rank。
+# Historical LoRA comparison: the dataset grew fivefold relative to the 1,050-problem rank-32, target-all run.
+# LoRA learns a low-rank task adaptation, so a larger dataset need not require a proportional rank increase.
+# More examples mainly improve diversity; capacity requirements do not necessarily grow linearly.
+# A higher rank was to be considered only if converged loss remained much higher than the smaller-data run.
 
 ### model
 # model_name_or_path: /path/to/Qwen2.5-Math-7B-Instruct
@@ -29,14 +29,14 @@
 # ### output
 # output_dir: /path/to/lora_output_dir
 # logging_steps: 50
-# save_steps: 200          # 数据量×5, 总步数会大幅增加, save_steps相应调大, 避免
-#                           # checkpoint保存过于频繁(虽然LoRA checkpoint很小,不像
-#                           # 全参那样有磁盘压力, 但过于频繁的保存会拖慢整体训练速度)
+# save_steps: 200          # More data produces more updates; consider a less frequent checkpoint interval.
+#                          # LoRA checkpoints are smaller than full-parameter checkpoints, but writing
+#                          # them too frequently can still slow training.
 # save_strategy: steps
 # plot_loss: true
 # overwrite_output_dir: false
-# save_total_limit: 3        # LoRA checkpoint很小(几百MB), 可以多留几个, 不用像
-#                             # 全参那样精打细算
+# save_total_limit: 3        # Small LoRA checkpoints can support retaining more snapshots
+#                            # than full-parameter checkpoints under the same disk budget.
 # load_best_model_at_end: false
 # metric_for_best_model: eval_loss
 # greater_is_better: false

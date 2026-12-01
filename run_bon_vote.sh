@@ -1,13 +1,13 @@
 #!/bin/bash
-# 多卡数据并行跑 bon_vote.py: 每张卡一个 shard 独立加载模型各跑各的, 全跑完再 merge。
-# 用法:
-#   bash run_bon_vote.sh <mode> <PRM路径> <候选轨迹jsonl> <problems jsonl> <score_scheme> <输出前缀> [卡数]
+# Data-parallel bon_vote.py: load one model per GPU, score independent shards, then merge.
+# Usage:
+#   bash run_bon_vote.sh <mode> <prm_model> <trajectory_jsonl> <problems_jsonl> <score_scheme> <output_prefix> [num_gpus]
 #   mode = ours | scalar | skywork
-# 例:
+# Examples:
 #   bash run_bon_vote.sh ours    /path/PRM   runs/bon/cand.jsonl data/olympiad.jsonl v6 runs/bon/ours    8
 #   bash run_bon_vote.sh scalar  /path/Qwen  runs/bon/cand.jsonl data/olympiad.jsonl v6 runs/bon/qwen    8
 #   bash run_bon_vote.sh skywork /path/Sky   runs/bon/cand.jsonl data/olympiad.jsonl v6 runs/bon/skywork 8
-# (majority 不用 PRM、不用多卡, 直接:
+# (Majority voting requires neither a PRM nor multiple GPUs; run it directly:
 #    python bon_vote.py --mode majority --traj <cand> --problems <prob> --out runs/bon/majority.json )
 
 set -e

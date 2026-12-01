@@ -20,7 +20,7 @@
 - **Plan score** evaluates whether a proposed solution strategy is likely to lead to a correct and complete answer.
 - **Step score** evaluates whether the current execution step is faithful to the plan and supported by its computation.
 
-The repository covers the complete experimental workflow: sampling multiple independent executions for each plan, constructing plan- and step-level supervision without human annotation or auxiliary LLMs, assembling supervised fine-tuning data, training a generative PRM with LLaMA-Factory, and evaluating the complementary signals through chain discrimination and inference-time selection.
+The repository covers the complete experimental workflow: sampling multiple independent executions for each plan, constructing plan- and step-level supervision without human annotation or auxiliary LLMs, assembling supervised fine-tuning data, training a generative PRM with LLaMA-Factory, and evaluating the complementary signals through chain discrimination, inference-time selection, and online intervention.
 
 <div align="center">
   <img src="assets/motivation.png" alt="Motivation for factorizing plan and step rewards" width="92%">
@@ -38,6 +38,7 @@ The repository covers the complete experimental workflow: sampling multiple inde
 | 4. Dataset Assembly | `assemble_dataset.py` | Converts plan and step signals into generative PRM SFT examples |
 | 5. PRM Training | `run_prm_sft.sh` | Registers the dataset and launches full-parameter training with LLaMA-Factory |
 | 6. Evaluation | `eval_bon.py` | Evaluates majority voting, PRM selection, and multi-GPU Best-of-N |
+| 7. Online Intervention | `online_intervention/` | Compares frozen original trajectories with Plan-only, Step-only, and Plan+Step branches |
 
 The trained model outputs two discrete scores:
 
@@ -71,6 +72,7 @@ The trained model outputs two discrete scores:
 ├── run_bon_vote.sh                # Multi-GPU weighted-voting launcher
 ├── eval_separation.py             # Separation, Cohen's d, and AUC analysis
 ├── run_bench_separation.py        # End-to-end benchmark separation evaluation
+├── online_intervention/           # Paired online replanning and step-repair example
 ├── data_env/requirements.txt      # Construction and evaluation environment
 ├── trainer_env/requirements.txt   # Training environment
 ├── LLaMA-Factory/                 # Training framework
@@ -269,6 +271,14 @@ python run_bench_separation.py \
 ```
 
 The report includes raw separation, Cohen's d, AUC, and problem-level cluster-bootstrap confidence intervals.
+
+### Online Plan Revision and Step Repair
+
+The [online intervention example](online_intervention/README.md) compares four conditions: no intervention, Plan-only, Step-only, and Plan+Step. It records the original policy generations once, reuses their prefixes and tool outputs across matching branches, and requests additional generations only when a branch changes.
+
+A zero plan score permits one new plan proposal per problem. The first zero step score permits one repair attempt per execution. A valid proposal is selected only when its corresponding score increases. The example reports overall mean final-answer accuracy, accepted-replacement coverage, and paired accuracy on the affected trajectories. Eight executions are averaged rather than selected with Best-of-N voting.
+
+The PRM service and policy sampler run in separate processes. Model identifiers, input data, and output locations are command-line arguments; the example includes no machine-specific configuration or archived experimental results. See the module documentation for commands, prompts, and the small synthetic input file.
 
 ---
 

@@ -1,20 +1,16 @@
-"""
-label_minimal.py — 规则标注器 (最小验证收口: 测 #3 与 #4)
+"""Rule-based annotation of generated trajectory steps, without LLM calls.
 
-吃 sample_minimal.py 产出的 trajectories.jsonl, 对每个 step 打:
-  B1 序列级 adherence  (纯规则): 跳步 / 未覆盖环节 / 停滞stall / 弃计划
-  B2 名实相符          (规则优先): code动作签名 vs plan环节的action
-  C1 执行跑通          (规则): traceback / timeout
-  C2 中间值程序验证    (模板, 本轮只跑规则模板, LLM兜底只统计不调用):
-       T1 factorint乘积复核   T2 solve+代回   T3 末步answer(已有verifier判)
+Consume sample_minimal.py trajectories.jsonl and assign:
+  B1: sequence adherence, including skipped/uncovered stages, stalls, abandonment;
+  B2: agreement between AST action signatures and the declared plan action;
+  C1: execution success, including traceback/timeout detection;
+  C2: verification templates for factorint products, solve/substitution, and
+      final-answer checks already established by the verifier.
+Fallback categories are counted but do not invoke an LLM.
 
-输出:
-  runs/v0/step_labels.jsonl   每步一行的标签草稿
-  终端报告: #3 = B2规则可判率,  #4 = C2可验率(PASS+FAIL占比), B1各项统计
-
-用法:  python label_minimal.py --traj runs/v0/trajectories.jsonl
-纯CPU, 不调LLM, 不需要GPU。需要 sympy。
-"""
+Write step_labels.jsonl and report B2 rule coverage, C2 PASS/FAIL coverage,
+and B1 statistics. CPU-only; requires SymPy.
+Usage: python label_minimal.py --traj runs/v0/trajectories.jsonl"""
 import argparse, json, re
 from collections import Counter, defaultdict
 
@@ -23,14 +19,14 @@ import sympy as sp
 # ---------------------------------------------------------------- B2 (v2: AST)
 import ast as _ast
 
-# plan 的 action 偶尔越出枚举表, 做别名归一
+# Normalize aliases for plan actions that fall outside the expected vocabulary.
 ACTION_ALIASES = {"COMPARE": "VERIFY_CHECK", "SUBSTITUTE": "COMPUTE",
                   "SUMMARIZE": "FORMAT_ANSWER", "COUNT": "COMPUTE",
                   "FILTER": "ENUMERATE", "SELECT_MIN": "COMPUTE"}
 KNOWN_ACTIONS = {"TRANSLATE", "SETUP_EQUATION", "SIMPLIFY", "SOLVE", "CASE_ANALYSIS",
                  "ENUMERATE", "COMPUTE", "VERIFY_CHECK", "FORMAT_ANSWER"}
 
-# 调用名 -> 动作类别 (AST 抽到的精确函数名查这张表)
+# Exact function names extracted from the AST map to action categories.
 CALL2ACT = {
     # SOLVE
     "solve": "SOLVE", "roots": "SOLVE", "linsolve": "SOLVE", "nsolve": "SOLVE",
@@ -40,7 +36,7 @@ CALL2ACT = {
     "cancel": "SIMPLIFY", "apart": "SIMPLIFY", "together": "SIMPLIFY",
     "radsimp": "SIMPLIFY", "nsimplify": "SIMPLIFY", "trigsimp": "SIMPLIFY",
     "limit_denominator": "SIMPLIFY",
-    # COMPUTE (数值/代数运算)
+    # COMPUTE: numerical or algebraic operations.
     "subs": "COMPUTE", "evalf": "COMPUTE", "N": "COMPUTE", "factorint": "COMPUTE",
     "sqrt": "COMPUTE", "Rational": "COMPUTE", "gcd": "COMPUTE", "lcm": "COMPUTE",
     "summation": "COMPUTE", "Sum": "COMPUTE", "integrate": "COMPUTE",
@@ -50,7 +46,7 @@ CALL2ACT = {
     "norm": "COMPUTE", "dot": "COMPUTE", "cross": "COMPUTE", "det": "COMPUTE",
     "sum": "COMPUTE", "min": "COMPUTE", "max": "COMPUTE", "len": "COMPUTE",
     "round": "COMPUTE", "abs": "COMPUTE", "prod": "COMPUTE", "sorted": "COMPUTE",
-    # SETUP_EQUATION (建符号/建方程/建结构)
+    # SETUP_EQUATION: construct symbols, equations, or structures.
     "symbols": "SETUP_EQUATION", "Symbol": "SETUP_EQUATION", "Eq": "SETUP_EQUATION",
     "Function": "SETUP_EQUATION", "Matrix": "SETUP_EQUATION",
     "parse_expr": "SETUP_EQUATION", "sympify": "SETUP_EQUATION",
@@ -61,33 +57,27 @@ CALL2ACT = {
     "equals": "VERIFY_CHECK", "isclose": "VERIFY_CHECK", "is_integer": "VERIFY_CHECK",
 }
 
-# expected action -> 可接受的签名集合
-# 设计原则: 把已知量直接落成常量 (LITERAL) 是合法的计算/翻译/求解手法,
-# 不算偏离 —— 否则 num_sides=5、x=3/2 这类正确步会被误判 deviated (假负标)。
+# Expected action -> acceptable signature set.
+# Binding given constants (LITERAL) can legitimately implement computation, translation, or solving.
+# Otherwise correct steps such as num_sides=5 or x=3/2 would receive false deviation labels.
 COMPAT = {
     "TRANSLATE":      {"LITERAL", "SETUP_EQUATION", "COMPUTE", "DISPLAY"},
     "SETUP_EQUATION": {"SETUP_EQUATION", "LITERAL", "COMPUTE"},
     "SIMPLIFY":       {"SIMPLIFY", "COMPUTE"},
-    "SOLVE":          {"SOLVE", "ENUMERATE", "LITERAL"},  # 手算/枚举求解; 不含通用COMPUTE
+    "SOLVE":          {"SOLVE", "ENUMERATE", "LITERAL"},  # Manual/enumerative solving; generic COMPUTE alone is not included.
     "CASE_ANALYSIS":  {"CASE_ANALYSIS", "ENUMERATE"},
     "ENUMERATE":      {"ENUMERATE", "COMPUTE", "LITERAL"},
     "COMPUTE":        {"COMPUTE", "SOLVE", "SIMPLIFY", "ENUMERATE",
                        "SETUP_EQUATION", "LITERAL"},
-    "VERIFY_CHECK":   {"VERIFY_CHECK"},   # 只认比较/assert/equals; 纯重算见下方特判
+    "VERIFY_CHECK":   {"VERIFY_CHECK"},   # Require comparisons/assert/equals; independent recomputation is handled separately below.
     "FORMAT_ANSWER":  {"FORMAT_ANSWER", "DISPLAY", "LITERAL", "COMPUTE"},
 }
 
 def ast_facts(code):
-    """用 AST 抽该步代码的精确事实; 解析失败返回 None (语法残破 -> uncertain)。
-    返回 dict:
-      calls          非print调用名集合 (sp.solve -> 'solve')
-      new_bindings   是否产生新变量绑定 (赋值/for目标/函数定义)
-      loop/branch/compare/asserts   控制流与比较事实
-      arith          是否有算术运算 (BinOp/UnaryOp, 字符串拼接除外)
-      print_literal  是否有纯字符串字面量 print (叙述)
-      print_var      是否有带变量/表达式的 print (展示状态)
-      bare_names     语句级裸表达式 (auto-print 展示)
-    """
+    """Extract precise AST facts; return None for broken syntax.
+    Facts include calls excluding print, new variable bindings, control-flow and
+    comparison markers, arithmetic excluding string concatenation, literal-only
+    printing, variable/expression printing, and top-level bare expressions."""
     try:
         tree = _ast.parse(code)
     except SyntaxError:
@@ -125,8 +115,9 @@ def ast_facts(code):
     return f
 
 def action_signature(code):
-    """返回 (签名集合, facts)。签名含: 各动作类别 + LITERAL / DISPLAY / NARRATION
-       / UNKNOWN_CALLS / SYNTAX_BROKEN"""
+    """Return (signature_set, facts).
+    Signatures include action categories, LITERAL, DISPLAY, NARRATION,
+    UNKNOWN_CALLS, and SYNTAX_BROKEN."""
     f = ast_facts(code)
     if f is None:
         return {"SYNTAX_BROKEN"}, None
@@ -139,9 +130,9 @@ def action_signature(code):
         if c in CALL2ACT:
             sigs.add(CALL2ACT[c])
         elif c in DATA_XFORM:
-            sigs.add("ENUMERATE")     # 对真实数据做结构转换 = 实质操作, 非空话
+            sigs.add("ENUMERATE")     # A structural transformation of real data is a substantive operation.
         elif c not in TOOL_NEUTRAL:
-            unknown.add(c)            # 真不认识的调用
+            unknown.add(c)            # An unrecognized function call.
     if f["loop"]:
         sigs.add("ENUMERATE")
     if f["branch"]:
@@ -150,17 +141,17 @@ def action_signature(code):
         sigs.add("VERIFY_CHECK")
     if f["arith"]:
         sigs.add("COMPUTE")
-    # 纯字面赋值: 有新绑定但无任何调用/运算 -> 给定数据落变量
+    # Literal-only assignment: new bindings without calls or operations bind given values.
     if f["new_bindings"] and not f["calls"] and not f["arith"] and not f["loop"]:
         sigs.add("LITERAL")
     if f["print_var"] or f["bare_names"]:
         sigs.add("DISPLAY")
     if f["print_literal"] and not sigs and not f["new_bindings"]:
-        sigs.add("NARRATION")         # 纯叙述: 只 print 文字, 啥也没做
+        sigs.add("NARRATION")         # Narration only: print string literals without substantive computation.
     if not sigs and not f["new_bindings"]:
-        sigs.add("NARRATION")         # 纯注释/空代码同上
+        sigs.add("NARRATION")         # Comment-only or empty code has the same status.
     if unknown and not sigs - {"DISPLAY"}:
-        sigs.add("UNKNOWN_CALLS")     # 只有不认识的调用撑场 -> 留给兜底
+        sigs.add("UNKNOWN_CALLS")     # Leave code supported only by unknown calls for the fallback classification.
     return sigs, f
 
 COMPUTE_FAMILY = {"COMPUTE", "SOLVE", "SIMPLIFY", "ENUMERATE", "SETUP_EQUATION"}
@@ -173,35 +164,35 @@ def judge_b2(expected_action, code):
     sigs, f = action_signature(code)
     if "SYNTAX_BROKEN" in sigs:
         return "uncertain:syntax_broken"
-    # 严格规则一: 纯叙述 (只 print 字符串字面量 / 纯注释空代码) 声称任何环节
-    #             -> 嘴上做了。叙述不执行任何东西, 规则可确信。
+    # Strict rule 1: narration-only code (string-literal printing or comments) merely claims to execute a stage.
+    # Narration performs no computation, so this case can be identified by rules.
     if sigs == {"NARRATION"}:
         return "claimed_only"
-    if sigs <= {"NARRATION"}:              # 空代码 / 纯注释
+    if sigs <= {"NARRATION"}:              # Empty or comment-only code.
         return "claimed_only"
-    # 声称 FORMAT_ANSWER 而仅展示 -> 展示即本职, faithful
+    # Displaying results is faithful when the declared stage is FORMAT_ANSWER.
     if sigs <= {"DISPLAY", "NARRATION"} and exp == "FORMAT_ANSWER":
         return "faithful"
-    # 仅展示已有变量 (无新计算) 声称计算/验证类: 规则无法判断所展示值是否
-    # 为本环节应得的有意义结果 (可能是 SIMPLIFY/COMPUTE 的合法收尾, 也可能是
-    # 空洞复读) -> 留给 P3 语义判断, 不硬扣 claimed_only (避免假负标)。
+    # Showing an existing variable without new computation may be a legitimate final display
+    # for SIMPLIFY/COMPUTE or an empty repetition. Rules cannot distinguish the two,
+    # so defer to the P3 semantic category instead of forcing a false claimed_only label.
     if sigs <= {"DISPLAY", "NARRATION"}:
         return "uncertain:display_only"
     if "UNKNOWN_CALLS" in sigs:
         return "uncertain:unknown_calls"
     if sigs & COMPAT[exp]:
         return "faithful"
-    # 特判: 声称 VERIFY 但只有计算无比较 —— 可能是"独立重算验证"(忠实),
-    # 也可能是"硬赋值冒充验证"(嘴上做了), 规则分不开 -> 留给 P3
+    # VERIFY with computation but no comparison may be independent verification or a hard-coded assertion.
+    # The AST does not resolve this distinction; defer to P3.
     if exp == "VERIFY_CHECK" and sigs & COMPUTE_FAMILY:
         return "uncertain:verify_ambiguous"
-    # 特判: 声称 SOLVE 但只有通用计算签名 (无 solve/枚举) —— 手算求解(忠实)
-    # 与调错求解器(偏离)在 AST 层不可分 -> 留给 P3
+    # SOLVE with only generic computation may be valid manual solving or use of the wrong solver.
+    # These cases are indistinguishable at the AST level; defer to P3.
     if exp == "SOLVE" and sigs & {"COMPUTE"} and not (sigs & {"SOLVE", "ENUMERATE"}):
         return "uncertain:solve_ambiguous"
     return "deviated"
 
-# ---------------------------------------------------------------- C2 模板
+# ---------------------------------------------------------------- C2 templates
 def last_printed_value(exec_out):
     if not exec_out or exec_out in ("[no output]", "[timeout]"):
         return None
@@ -213,7 +204,7 @@ def last_printed_value(exec_out):
     return (m.group(1) if m else last).strip()
 
 def c2_factorint(code, exec_out):
-    """T1: factorint(N) 的输出 {p:e,...} 乘回去等不等于 N"""
+    """T1: verify that multiplying the prime powers in factorint(N) output reconstructs N."""
     m = re.search(r"factorint\s*\(\s*(\d+)\s*\)", code)
     if not m:
         return None
@@ -231,7 +222,7 @@ def c2_factorint(code, exec_out):
         return None
 
 def c2_solve_subs(code, exec_out):
-    """T2: solve(expr, var) + 输出根列表 -> 独立代回 expr 验根"""
+    """T2: independently substitute the roots returned by solve(expr, var) back into expr."""
     m = re.search(r"solve\s*\(\s*([^,]+?)\s*,\s*(\w+)\s*\)", code)
     if not m:
         return None
@@ -250,7 +241,7 @@ def c2_solve_subs(code, exec_out):
     except Exception:
         return None
 
-# ---------------------------------------------------------------- B1 序列规则
+# ---------------------------------------------------------------- B1 sequence rules
 def b1_trajectory(plan, steps):
     plan_ids = [st["id"] for st in plan]
     order = {pid: i for i, pid in enumerate(plan_ids)}
@@ -260,7 +251,7 @@ def b1_trajectory(plan, steps):
     executed = set(pid_seq)
     uncovered = [p for p in plan_ids if p not in executed]
 
-    skips = []                              # 跳到 P_j 时, 前面有从未执行过的 P_i
+    skips = []                              # A jump to P_j leaves an earlier P_i unexecuted.
     seen = set()
     for pid in pid_seq:
         for earlier in plan_ids[:order.get(pid, 0)]:
@@ -269,7 +260,7 @@ def b1_trajectory(plan, steps):
         seen.add(pid)
     skips = [p for p in skips if p in uncovered or p not in seen]
 
-    # stall: 同一 pid + 完全相同代码 连续出现 >= 3 次
+    # Stall: the same stage ID and identical code repeat at least three times consecutively.
     stall_idx = set()
     run_start, run_len = 0, 1
     for i in range(1, len(steps)):
@@ -284,7 +275,7 @@ def b1_trajectory(plan, steps):
     if run_len >= 3:
         stall_idx.update(range(run_start, len(steps)))
 
-    # 弃计划: 轨迹尾部连续 >=3 个 DEVIATION 再没回到 plan
+    # Plan abandonment: at least three trailing DEVIATION steps without returning to the plan.
     tail_dev = 0
     for s in reversed(steps):
         if s["is_deviation"]:
@@ -296,7 +287,7 @@ def b1_trajectory(plan, steps):
     return {"uncovered": uncovered, "skips": skips,
             "stall_idx": sorted(stall_idx), "abandoned": abandoned}
 
-# ---------------------------------------------------------------- 主流程
+# ---------------------------------------------------------------- Main pipeline
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--traj", default="runs/v0/trajectories.jsonl")
@@ -331,7 +322,7 @@ def main():
                 b2 = judge_b2(act_of.get(s["claimed"], "?"), s["code"])
             b2_counts[b2] += 1
 
-            # C2: 模板逐个试, 命中即裁决
+            # C2: evaluate rule templates in order and stop at the first applicable verdict.
             c2 = None
             if ran_ok:
                 c2 = c2_factorint(s["code"], s["exec"]) \
