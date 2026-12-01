@@ -165,7 +165,8 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--problems", required=True)
     ap.add_argument("--out", default="runs/Separation/gaokao2023en")
-    ap.add_argument("--n_problems", type=int, default=500)
+    ap.add_argument("--n_problems", type=int, default=None,
+                    help="Number of input problems to process; omit to use the full dataset")
     ap.add_argument("--M", type=int, default=2, help="plans per problem")
     ap.add_argument("--N", type=int, default=4, help="executions per plan")
     ap.add_argument("--max_steps", type=int, default=15)
@@ -178,6 +179,8 @@ def main():
     ap.add_argument("--workers", type=int, default=64,
                     help="代码执行验证的并发线程数 (CPU, 等子进程I/O)")
     args = ap.parse_args()
+    if args.n_problems is not None and args.n_problems < 1:
+        ap.error("--n_problems must be positive; omit it to use the full dataset")
     os.makedirs(args.out, exist_ok=True)
 
     from vllm import LLM, SamplingParams

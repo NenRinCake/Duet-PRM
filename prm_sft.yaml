@@ -22,7 +22,7 @@
 # dataset: factorized_prm
 # template: qwen
 # cutoff_len: 8192
-# max_samples: 1000000
+# Leave max_samples unset to use every dataset record.
 # overwrite_cache: true
 # preprocessing_num_workers: 16
 
@@ -57,7 +57,7 @@ deepspeed: /path/to/Duet-PRM/LLaMA-Factory/examples/deepspeed/ds_z3_config.json
 dataset: factorized_prm
 template: qwen
 cutoff_len: 8192
-max_samples: 1000000
+# Leave max_samples unset to use every dataset record.
 overwrite_cache: true
 preprocessing_num_workers: 16
 

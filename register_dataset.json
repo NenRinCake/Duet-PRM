@@ -1,5 +1,5 @@
 {
-  "_comment": "把下面 factorized_prm 这一项合并进 LLaMA-Factory 的 data/dataset_info.json (不是替换整个文件, 是加一个键)。file_name 用你的 sft_dataset.jsonl 的绝对路径或放到 LF 的 data/ 目录下用相对名。",
+  "_comment": "Merge the factorized_prm entry below into LLaMA-Factory's data/dataset_info.json, preserving its existing entries. Set file_name to the dataset location, or use a relative name when placing the dataset in LLaMA-Factory's data directory.",
 
   "factorized_prm": {
     "file_name": "/path/to/sft_dataset.jsonl",

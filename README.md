@@ -129,13 +129,14 @@ python sample_minimal.py \
   --model /path/to/Qwen3-8B \
   --problems /path/to/train.jsonl \
   --out runs/train \
-  --n_problems 1000 \
   --M 2 \
   --N 4 \
   --tp 8
 ```
 
 This produces `runs/train/trajectories.jsonl`. Here, **M** is the number of plans per problem and **N** is the number of executions sampled for each plan.
+
+Both samplers process the full input dataset when `--n_problems` is omitted. To select a subset, pass a positive count such as `--n_problems 100`; this selects the first records in the input file.
 
 ### 2. Label Plan Adherence
 
@@ -173,6 +174,8 @@ The assembled file follows the Alpaca schema with three primary fields: **instru
 
 The active configuration in `prm_sft.yaml` performs full-parameter SFT with DeepSpeed ZeRO-3 on eight GPUs. Training starts from the base model and never resumes from an old checkpoint automatically.
 
+The training configuration leaves `max_samples` unset, so dataset loading uses all records. Set this option explicitly only when a subset is intended; the validation split is controlled separately by `val_size`.
+
 Set the three required paths and launch training:
 
 ```bash
@@ -202,11 +205,12 @@ python sample_minimal_ref.py \
   --model /path/to/Qwen3-8B \
   --problems /path/to/test.jsonl \
   --out runs/eval \
-  --n_problems 500 \
   --M 2 \
   --N 4 \
   --tp 8
 ```
+
+Omitting `--n_problems` during candidate generation uses every problem in the supplied file. The online reference recorder follows the same rule for its optional `--n` argument.
 
 ### Majority-Vote Baseline
 
