@@ -1,4 +1,4 @@
-# Duet-PRM: Plan-and-Step Factorized Process Reward Modeling
+# Duet-PRM: Factorizing Plan Reliability and Step Correctness in Process Reward Models
 
 🧭 Plan Reliability | 🔎 Step Correctness | ⚙️ Automated Supervision
 
