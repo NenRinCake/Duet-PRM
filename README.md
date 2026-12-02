@@ -288,23 +288,21 @@ The PRM service and policy sampler run in separate processes. Model identifiers,
 
 ---
 
-## 📝 Reproducibility Notes
-
-- Keep **M**, **N**, decoding temperatures, and random seeds fixed when comparing PRMs.
-- Reuse the same candidate trajectories across selection methods for a fair Best-of-N comparison.
-- `--problems` is required for dataset assembly and PRM scoring. It must contain the original questions in the same row order used to generate the trajectories (`prob_idx` is a zero-based row index). Missing questions, empty question text, and invalid indices are rejected before model loading. Majority voting and shard merging do not require this file.
-- Match `--score_scheme` to the training target format used by the evaluated checkpoint.
-- Use a fresh `OUTPUT_DIR` for every training run.
-
-<!--
-## 📄 Paper
-
-Paper link: ARXIV_URL
-
 ## 📖 Citation
 
-The BibTeX entry will be added after the paper is publicly available.
--->
+If you find this work useful, please cite:
+
+```bibtex
+@misc{lin2026duetprmfactorizingplanreliability,
+      title={Duet-PRM: Factorizing Plan Reliability and Step Correctness in Process Reward Models}, 
+      author={Zhimin Lin and Morunliu Yang and Chen Zhong and Juntao Li and Min Zhang},
+      year={2026},
+      eprint={2612.02167},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2612.02167}, 
+}
+```
 
 ---
 
