@@ -6,6 +6,7 @@
 
 [![Data/Eval: Python 3.10](https://img.shields.io/badge/data%20%26%20eval-python%203.10-blue.svg)](https://www.python.org/downloads/)
 [![Training: Python 3.11](https://img.shields.io/badge/training-python%203.11-purple.svg)](https://www.python.org/downloads/)
+[![arXiv](https://img.shields.io/badge/arXiv-preprint-b31b1b.svg)](https://arxiv.org/abs/2612.02167)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 <!--
 [![arXiv](https://img.shields.io/badge/arXiv-preprint-b31b1b.svg)](ARXIV_URL)
